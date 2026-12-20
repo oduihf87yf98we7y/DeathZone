@@ -1,0 +1,35 @@
+{
+  "id": "/",
+  "name": "DEATHZONE",
+  "short_name": "DEATHZONE",
+  "description": "Juego 2D de supervivencia zombie, exploración urbana, herrerías y gestión comunitaria.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#0A070D",
+  "theme_color": "#0A070D",
+  "lang": "es",
+  "prefer_related_applications": false,
+  "categories": ["games", "action"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

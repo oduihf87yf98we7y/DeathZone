@@ -1,0 +1,170 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #070609;
+    color: #d6d3d1;
+    font-family: ui-sans-serif, "Segoe UI", system-ui, -apple-system, sans-serif;
+    user-select: none;
+  }
+}
+
+.border-3 {
+  border-width: 2px;
+}
+
+.dz-horror-panel {
+  background: linear-gradient(180deg, rgba(16, 14, 18, 0.94) 0%, rgba(10, 9, 12, 0.94) 100%);
+  border: 1.5px solid rgba(94, 29, 34, 0.72);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.dz-horror-canvas {
+  background: #070609;
+}
+
+@keyframes dz-flicker {
+  0%, 19%, 21%, 23%, 25%, 54%, 56%, 100% {
+    opacity: 1;
+  }
+  20%, 24%, 55% {
+    opacity: 0.55;
+  }
+  53% {
+    opacity: 0.82;
+  }
+}
+
+@keyframes dz-tremor {
+  0%, 92%, 100% {
+    transform: translate3d(0, 0, 0) skewX(0deg);
+  }
+  93% {
+    transform: translate3d(-2px, 1px, 0) skewX(-1.2deg);
+  }
+  95% {
+    transform: translate3d(2px, -1px, 0) skewX(1deg);
+  }
+  97% {
+    transform: translate3d(-1px, 0, 0) skewX(0deg);
+  }
+}
+
+@keyframes dz-glitch-red {
+  0%, 88%, 100% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0);
+  }
+  89% {
+    opacity: 0.65;
+    transform: translate3d(-4px, 1px, 0);
+  }
+  91% {
+    opacity: 0.35;
+    transform: translate3d(3px, -1px, 0);
+  }
+  92% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes dz-blood-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+.dz-title-flicker {
+  animation: dz-flicker 5.4s infinite steps(1, end), dz-tremor 7.2s infinite ease-in-out;
+}
+
+.dz-title-glitch {
+  animation: dz-glitch-red 6.5s infinite linear;
+}
+
+.dz-vignette-pulse {
+  animation: dz-blood-pulse 4.8s infinite ease-in-out;
+}
+
+@keyframes dz-vhs-scroll {
+  0% {
+    top: -15%;
+    opacity: 0.08;
+  }
+  50% {
+    opacity: 0.16;
+  }
+  100% {
+    top: 112%;
+    opacity: 0.06;
+  }
+}
+
+@keyframes dz-ticker-move {
+  0% {
+    transform: translate3d(100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(-120%, 0, 0);
+  }
+}
+
+@keyframes dz-static-flash {
+  0%, 100% {
+    background-color: #141418;
+  }
+  20% {
+    background-color: #2b2b34;
+  }
+  40% {
+    background-color: #0d0d11;
+  }
+  60% {
+    background-color: #3a3a45;
+  }
+  80% {
+    background-color: #121218;
+  }
+}
+
+@keyframes dz-btn-static {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  33% {
+    transform: translate3d(-1px, 0, 0);
+  }
+  66% {
+    transform: translate3d(1px, 0, 0);
+  }
+}
+
+.dz-vhs-band {
+  animation: dz-vhs-scroll 4.2s infinite linear;
+}
+
+.dz-ticker {
+  animation: dz-ticker-move 22s infinite linear;
+}
+
+.dz-static-burst {
+  animation: dz-static-flash 0.18s infinite steps(1, end);
+}
+
+.dz-menu-btn:hover {
+  animation: dz-btn-static 0.14s linear 2;
+  box-shadow: 0 0 18px rgba(185, 28, 28, 0.35), 0 6px 18px rgba(0, 0, 0, 0.85);
+}
+
+
