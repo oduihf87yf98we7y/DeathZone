@@ -15,6 +15,7 @@ import {
   PlayerState,
   RecipeDef,
   SaveData,
+  StairwellDef,
   TradeOffer,
   VehicleType,
   WaterBody,
@@ -247,7 +248,7 @@ const POLICE_ITEMS: ItemId[] = [
   'pistol', 'rifle', 'ammo', 'rifle_ammo', 'flashlight', 'batteries', 'whistle', 'crowbar', 'padlock', 'duct_tape',
 ];
 const SMITHY_ITEMS: ItemId[] = [
-  'scrap', 'steel_plates', 'sheet_metal', 'reinforced_beams', 'nails', 'screws', 'nuts_washers', 'metal_hinges',
+  'sledgehammer', 'scrap', 'steel_plates', 'sheet_metal', 'reinforced_beams', 'nails', 'screws', 'nuts_washers', 'metal_hinges',
   'iron_pipes', 'barbed_wire', 'wire_mesh', 'welder', 'hacksaw', 'hammer', 'axe', 'pickaxe', 'charcoal',
 ];
 const HARDWARE_ITEMS: ItemId[] = [
@@ -1498,7 +1499,9 @@ export function rollVehicleLoot(
     case 'van':
       return [{ itemId: pickFrom(['canned_beans', 'canned_soup', 'water_bottle', 'duct_tape', 'wrench'] as ItemId[], rng), count: 1 }];
     case 'cargo_truck':
-      return [{ itemId: pickFrom(['wood_planks', 'bricks', 'cement_bag', 'sheet_metal', 'nails'] as ItemId[], rng), count: 2 + Math.floor(rng() * 3) }];
+      return rng() < 0.22
+        ? [{ itemId: 'sledgehammer', count: 1 }]
+        : [{ itemId: pickFrom(['wood_planks', 'bricks', 'cement_bag', 'sheet_metal', 'nails'] as ItemId[], rng), count: 2 + Math.floor(rng() * 3) }];
     case 'pickup':
       return [{ itemId: pickFrom(['scrap', 'gasoline', 'rope', 'hammer', 'waterproof_tarp'] as ItemId[], rng), count: 1 }];
     default:
@@ -1806,5 +1809,205 @@ export function stepPlayerVerticality(
 
   return { jumped, landed, impactSpeed };
 }
+
+// --- Multi-Floor Buildings, Stairwells, Ceilings & 3D Wall Blocking ---
+
+export const BUILDING_FLOOR_HEIGHT_M = 3.4;
+export const BUILDING_SLAB_THICKNESS_M = 0.22;
+
+export function isInsideStairwellRect(x: number, y: number, st: StairwellDef, pad = 0): boolean {
+  return x >= st.x - pad && x <= st.x + st.w + pad && y >= st.y - pad && y <= st.y + st.h + pad;
+}
+
+/**
+ * Returns the exact ramp elevation (meters) when standing inside a stairwell,
+ * linearly interpolating from `fromFloor * 3.4` to `toFloor * 3.4` along `dir`.
+ */
+export function getStairwellHeightAt(x: number, y: number, st: StairwellDef): number {
+  let t = 0;
+  if (st.dir === 'e') {
+    t = (x - st.x) / Math.max(1, st.w);
+  } else if (st.dir === 'w') {
+    t = 1 - (x - st.x) / Math.max(1, st.w);
+  } else if (st.dir === 's') {
+    t = (y - st.y) / Math.max(1, st.h);
+  } else {
+    t = 1 - (y - st.y) / Math.max(1, st.h);
+  }
+  const clamped = Math.max(0, Math.min(1, t));
+  const y0 = st.fromFloor * BUILDING_FLOOR_HEIGHT_M;
+  const y1 = st.toFloor * BUILDING_FLOOR_HEIGHT_M;
+  return y0 + (y1 - y0) * clamped;
+}
+
+/**
+ * Computes the highest walkable surface elevation below (or within step-up tolerance of) `currentZ`
+ * across outdoor platforms, building upper slabs (with exact stairwell cutouts), stairwell ramps, and balconies.
+ */
+export function getMultiFloorSurfaceAt(
+  x: number,
+  y: number,
+  radius: number,
+  currentZ: number,
+  buildings: Building[],
+  platforms: ElevationPlatform[]
+): number {
+  let best = getGroundHeightAt(x, y, radius, currentZ, platforms);
+  const stepTol = 0.58;
+
+  for (const b of buildings) {
+    const floors = b.floors ?? 1;
+    // Check balcony first (even if outside main building footprint)
+    if (b.balcony) {
+      const bal = b.balcony;
+      const balY = bal.floor * BUILDING_FLOOR_HEIGHT_M;
+      if (
+        x + radius * 0.5 > bal.x &&
+        x - radius * 0.5 < bal.x + bal.w &&
+        y + radius * 0.5 > bal.y &&
+        y - radius * 0.5 < bal.y + bal.h &&
+        currentZ >= balY - stepTol &&
+        balY > best
+      ) {
+        best = balY;
+      }
+    }
+
+    if (floors <= 1) continue;
+    const insideX = x + radius * 0.45 > b.x && x - radius * 0.45 < b.x + b.w;
+    const insideY = y + radius * 0.45 > b.y && y - radius * 0.45 < b.y + b.h;
+    if (!insideX || !insideY) continue;
+
+    // Stairwell ramp colliders
+    if (b.stairwells) {
+      for (const st of b.stairwells) {
+        if (isInsideStairwellRect(x, y, st, 2)) {
+          const rampY = getStairwellHeightAt(x, y, st);
+          if (currentZ >= rampY - 0.85 && rampY <= currentZ + 0.95 && rampY > best) {
+            best = rampY;
+          }
+        }
+      }
+    }
+
+    // Upper floor solid slabs with exact stairwellHole cutouts
+    for (let f = 1; f < floors; f++) {
+      const slabY = f * BUILDING_FLOOR_HEIGHT_M;
+      if (currentZ < slabY - stepTol) continue;
+      let inHole = false;
+      if (b.stairwells) {
+        for (const st of b.stairwells) {
+          if (st.toFloor === f && isInsideStairwellRect(x, y, st, -3)) {
+            inHole = true;
+            break;
+          }
+        }
+      }
+      if (!inHole && slabY > best) {
+        best = slabY;
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Returns the bottom height (meters) of the permanent interior ceiling directly above `(x, y)`
+ * for the entity's current floor, or `undefined` when outdoors or rising inside an open stairwell cutout.
+ */
+export function getInteriorCeilingAt(
+  x: number,
+  y: number,
+  currentZ: number,
+  buildings: Building[]
+): number | undefined {
+  for (const b of buildings) {
+    if (x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h) continue;
+    const floors = b.floors ?? 1;
+    const currentFloor = Math.max(0, Math.floor((currentZ + 0.35) / BUILDING_FLOOR_HEIGHT_M));
+    if (currentFloor >= floors) continue;
+    // Allow upward passage through a stairwell cutout opening to the floor above
+    if (b.stairwells) {
+      for (const st of b.stairwells) {
+        if (st.fromFloor === currentFloor && isInsideStairwellRect(x, y, st, 6)) {
+          return undefined;
+        }
+      }
+    }
+    return (currentFloor + 1) * BUILDING_FLOOR_HEIGHT_M - BUILDING_SLAB_THICKNESS_M;
+  }
+  return undefined;
+}
+
+/**
+ * Full 3D AABB check for solid building walls (0.25m thick, 3.4m tall per floor).
+ * Guarantees players can NEVER jump over a building wall even from adjacent low props.
+ */
+export function isBlockedByBuildingWall3D(
+  x: number,
+  y: number,
+  radius: number,
+  entityZ: number,
+  _entityHeight: number,
+  b: Building,
+  wallHeight = BUILDING_FLOOR_HEIGHT_M
+): boolean {
+  const totalWallTop = (b.floors ?? 1) * wallHeight;
+  if (entityZ >= totalWallTop - 0.05) return false;
+  const near = x > b.x - 40 && x < b.x + b.w + 40 && y > b.y - 40 && y < b.y + b.h + 40;
+  if (!near) return false;
+  const checkFloor = Math.floor((entityZ + 0.3) / wallHeight);
+
+  // Outer perimeter walls exist on ALL floors (no jumping over walls on upper stories either!)
+  const wallThick = 14;
+  if (checkFloor >= 1 && checkFloor < (b.floors ?? 1)) {
+    const onOuter =
+      Math.abs(x - b.x) < radius + wallThick ||
+      Math.abs(x - (b.x + b.w)) < radius + wallThick ||
+      Math.abs(y - b.y) < radius + wallThick ||
+      Math.abs(y - (b.y + b.h)) < radius + wallThick;
+    // Allow doorway to balcony on balcony floor
+    if (b.balcony && b.balcony.floor === checkFloor) {
+      const bal = b.balcony;
+      const inBalDoor = x > bal.x + 12 && x < bal.x + bal.w - 12 && Math.abs(y - (b.y + b.h)) < radius + wallThick + 4;
+      if (onOuter && !inBalDoor) return true;
+    } else if (onOuter) {
+      return true;
+    }
+    return false;
+  }
+
+  for (const w of b.walls) {
+    const cx = Math.max(w.x, Math.min(x, w.x + w.w));
+    const cy = Math.max(w.y, Math.min(y, w.y + w.h));
+    if ((x - cx) ** 2 + (y - cy) ** 2 < radius * radius) return true;
+  }
+  for (const d of b.doors) {
+    if (d.open || d.broken) continue;
+    const cx = Math.max(d.x, Math.min(x, d.x + d.w));
+    const cy = Math.max(d.y, Math.min(y, d.y + d.h));
+    if ((x - cx) ** 2 + (y - cy) ** 2 < radius * radius) return true;
+  }
+  return false;
+}
+
+/**
+ * Full multi-floor vertical physics solver combining stairwell slopes, floor slabs with cutouts,
+ * exterior balconies, outdoor parkour platforms, and permanent interior ceiling collision.
+ */
+export function resolveVerticalPhysics(
+  player: PlayerState,
+  dt: number,
+  buildings: Building[],
+  platforms: ElevationPlatform[],
+  wantsJump: boolean
+): { jumped: boolean; landed: boolean; impactSpeed: number; surfaceZ: number; ceilingTopM?: number } {
+  const surfaceZ = getMultiFloorSurfaceAt(player.x, player.y, player.radius, player.z, buildings, platforms);
+  const ceilingTopM = getInteriorCeilingAt(player.x, player.y, player.z, buildings);
+  const res = stepPlayerVerticality(player, dt, surfaceZ, wantsJump, ceilingTopM);
+  return { ...res, surfaceZ, ceilingTopM };
+}
+
 
 

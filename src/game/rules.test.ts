@@ -39,11 +39,18 @@ import {
   isOnRoad,
   ITEM_DEFS,
   MICRO_ZONE_SIZE,
+  BUILDING_FLOOR_HEIGHT_M,
+  BUILDING_SLAB_THICKNESS_M,
+  getInteriorCeilingAt,
+  getMultiFloorSurfaceAt,
+  getStairwellHeightAt,
+  isBlockedByBuildingWall3D,
   PLAYER_CROUCH_HEIGHT,
   PLAYER_STAND_HEIGHT,
   RECIPE_DEFS,
   repairSlot,
   resolveEntityBuildingCollisions,
+  resolveVerticalPhysics,
   revealFogAround,
   rollCampsiteLoot,
   rollLootPool,
@@ -822,15 +829,118 @@ test('stamina drains on sprint/spend, locks exhausted until 25%, and regenerates
   assert.ok(p.stamina >= 25);
 });
 
-test('generateWorld places starter sledgehammer and tactical platforms, low passages, and breakable walls across zones', () => {
+test('generateWorld excludes sledgehammer from starter house and spawns it via exploration pools', () => {
   const zones = createInitialMicroZones();
   const world = generateWorld(zones, 42069);
 
-  assert.ok(world.starterKit.some((k) => k.itemId === 'sledgehammer'), 'Starter kit must include sledgehammer');
+  assert.equal(world.starterKit.some((k) => (k.itemId as string) === 'sledgehammer'), false, 'Starter kit MUST NOT include sledgehammer');
+  assert.equal(world.starterKit.some((k) => (k.itemId as string) === 'flashlight'), false, 'Starter kit MUST NOT include flashlight');
+  assert.ok(world.starterKit.some((k) => k.itemId === 'backpack'), 'Starter kit must include backpack');
+  assert.ok(world.starterKit.some((k) => k.itemId === 'pocket_knife'), 'Starter kit must include pocket_knife');
+  assert.ok(world.starterKit.some((k) => k.itemId === 'canned_beans'), 'Starter kit must include canned_beans');
   assert.ok(ITEM_DEFS.sledgehammer, 'sledgehammer item definition must exist');
   assert.equal(TOOL_MODES.sledgehammer?.length, 5, 'sledgehammer must have 5 modes');
   assert.ok(world.platforms.length >= 20, `Expected climbable platforms across zones, got ${world.platforms.length}`);
   assert.ok(world.lowPassages.length >= 16, `Expected crouch passages across zones, got ${world.lowPassages.length}`);
   assert.ok(world.breakableWalls.length >= 16, `Expected breakable walls across zones, got ${world.breakableWalls.length}`);
+
+  // Confirm sledgehammer can actually drop from smithy, hardware, or cargo_truck exploration
+  let foundInSmithy = false;
+  let foundInHardware = false;
+  let foundInTruck = false;
+  for (let i = 0; i < 600; i++) {
+    let s = (i + 1) * 9301;
+    const rng = () => {
+      s = (s * 49297 + 233280) % 233280;
+      return s / 233280;
+    };
+    if (rollLootPool('smithy', true, rng).some((d) => d.itemId === 'sledgehammer')) foundInSmithy = true;
+    if (rollLootPool('hardware', true, rng).some((d) => d.itemId === 'sledgehammer')) foundInHardware = true;
+    if (rollVehicleLoot('cargo_truck', rng).some((d) => d.itemId === 'sledgehammer')) foundInTruck = true;
+  }
+  assert.ok(foundInSmithy, 'sledgehammer must be lootable in herrerías (smithy)');
+  assert.ok(foundInHardware, 'sledgehammer must be lootable in talleres/depósitos (hardware)');
+  assert.ok(foundInTruck, 'sledgehammer must be lootable in camiones de carga (cargo_truck)');
+
+  // Confirm breaking a wall removes its collision block
+  const testWall = { ...world.breakableWalls[0], hp: 60, maxHp: 60, broken: false, openingType: 'full' as const };
+  const wx = testWall.x + testWall.w * 0.5;
+  const wy = testWall.y + testWall.h * 0.5;
+  assert.equal(isBlockedByBreakableWall(wx, wy, 14, [testWall]), true);
+  const dmgRes = damageBreakableWall(testWall, 60);
+  assert.equal(dmgRes.broke, true);
+  assert.equal(isBlockedByBreakableWall(wx, wy, 14, [testWall]), false);
 });
+
+test('multi-floor city buildings include stairwells, balconies, and 2-4 stories in downtown', () => {
+  const zones = createInitialMicroZones();
+  const world = generateWorld(zones, 42069);
+
+  const starter = world.buildings.find((b) => b.id === world.starterHouseId)!;
+  assert.equal(starter.floors, 2, 'Starter house should be 2 stories');
+  assert.ok(starter.stairwells && starter.stairwells.length === 1, 'Starter house must have 1 interior stairwell');
+  assert.ok(starter.balcony, 'Starter house must have an exterior balcony');
+
+  const multi = world.buildings.filter((b) => (b.floors ?? 1) >= 2);
+  assert.ok(multi.length >= 40, `Expected plenty of multi-floor urban buildings, got ${multi.length}`);
+  for (const b of multi) {
+    assert.ok(b.stairwells && b.stairwells.length === (b.floors ?? 1) - 1, `Building ${b.type} missing stairwells for all floors`);
+  }
+
+  const tall = world.buildings.filter((b) => (b.floors ?? 1) >= 3);
+  assert.ok(tall.length >= 10, `Expected 3-4 story urban buildings (apartments/hospital), got ${tall.length}`);
+});
+
+test('resolveVerticalPhysics handles stairwell ramps, slab cutouts, balconies, and permanent ceilings', () => {
+  const zones = createInitialMicroZones();
+  const world = generateWorld(zones, 42069);
+  const b = world.buildings.find((x) => x.id === world.starterHouseId)!;
+  const st = b.stairwells![0];
+
+  // Ramp interpolates smoothly 0m -> 3.4m
+  assert.ok(Math.abs(getStairwellHeightAt(st.x + st.w * 0.5, st.y, st) - 0) < 0.05);
+  assert.ok(Math.abs(getStairwellHeightAt(st.x + st.w * 0.5, st.y + st.h * 0.5, st) - BUILDING_FLOOR_HEIGHT_M * 0.5) < 0.05);
+  assert.ok(Math.abs(getStairwellHeightAt(st.x + st.w * 0.5, st.y + st.h, st) - BUILDING_FLOOR_HEIGHT_M) < 0.05);
+
+  // Permanent ceiling blocks jumping through floor 0 roof, EXCEPT inside stairwell opening
+  const ceilingInRoom = getInteriorCeilingAt(b.x + 80, b.y + 80, 0, [b]);
+  assert.equal(ceilingInRoom, BUILDING_FLOOR_HEIGHT_M - BUILDING_SLAB_THICKNESS_M);
+  const ceilingInStairs = getInteriorCeilingAt(st.x + st.w * 0.5, st.y + st.h * 0.5, 0, [b]);
+  assert.equal(ceilingInStairs, undefined);
+
+  // Walking on upper slab at floor 1 stays elevated; walking over stairwell hole drops onto ramp
+  const slabSurface = getMultiFloorSurfaceAt(b.x + 80, b.y + 80, 14, BUILDING_FLOOR_HEIGHT_M, [b], []);
+  assert.equal(slabSurface, BUILDING_FLOOR_HEIGHT_M);
+  const holeSurface = getMultiFloorSurfaceAt(st.x + st.w * 0.5, st.y + st.h * 0.5, 14, BUILDING_FLOOR_HEIGHT_M, [b], []);
+  assert.ok(holeSurface < BUILDING_FLOOR_HEIGHT_M, `Expected stairwell cutout drop, got ${holeSurface}`);
+
+  // Walking onto balcony stays at floor 1 height; jumping inside room clamps below permanent ceiling
+  const bal = b.balcony!;
+  assert.equal(
+    getMultiFloorSurfaceAt(bal.x + bal.w * 0.5, bal.y + bal.h * 0.5, 14, BUILDING_FLOOR_HEIGHT_M, [b], []),
+    BUILDING_FLOOR_HEIGHT_M
+  );
+  const p = createEmptyPlayer(b.x + 80, b.y + 80);
+  const v = resolveVerticalPhysics(p, 0.05, [b], [], true);
+  assert.equal(v.jumped, true);
+  assert.ok(p.z + p.colliderHeight <= BUILDING_FLOOR_HEIGHT_M - BUILDING_SLAB_THICKNESS_M + 0.01);
+});
+
+test('isBlockedByBuildingWall3D prevents jumping over solid 3.4m walls even while airborne', () => {
+  const zones = createInitialMicroZones();
+  const world = generateWorld(zones, 42069);
+  const b = world.buildings.find((x) => x.id === world.starterHouseId)!;
+  const solidNorthWall = b.walls[0];
+  // Trying to pass through north wall at mid-jump height (z = 1.4m) MUST still be blocked
+  assert.equal(
+    isBlockedByBuildingWall3D(solidNorthWall.x + 40, solidNorthWall.y + solidNorthWall.h * 0.5, 14, 1.4, PLAYER_STAND_HEIGHT, b),
+    true
+  );
+  // Above full 2-story roofline (z = 7.0m), wall no longer blocks
+  assert.equal(
+    isBlockedByBuildingWall3D(solidNorthWall.x + 40, solidNorthWall.y + solidNorthWall.h * 0.5, 14, 7.0, PLAYER_STAND_HEIGHT, b),
+    false
+  );
+});
+
 

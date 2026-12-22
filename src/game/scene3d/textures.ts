@@ -21,6 +21,13 @@ export interface TextureBundle {
   mudMap: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   ambulanceCross: THREE.CanvasTexture;
+  ceilingMap: THREE.CanvasTexture;
+  ceilingBump: THREE.CanvasTexture;
+  interiorWallMap: THREE.CanvasTexture;
+  bloodDecalMap: THREE.CanvasTexture;
+  smokeMap: THREE.CanvasTexture;
+  foliageCutoutMap: THREE.CanvasTexture;
+  puddleMap: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -428,6 +435,174 @@ export function createProceduralTextures(maxAniso: number): TextureBundle {
   ambulanceCross.colorSpace = THREE.SRGBColorSpace;
   ambulanceCross.needsUpdate = true;
 
+  // 12. Dirty stained ceiling plaster + bump (water leaks, mold, cracks)
+  const [ceilC, ceilCtx] = makeCanvas(256);
+  const [ceilBc, ceilBctx] = makeCanvas(256);
+  {
+    const rng = seeded(1212);
+    ceilCtx.fillStyle = '#4e4b46';
+    ceilCtx.fillRect(0, 0, 256, 256);
+    ceilBctx.fillStyle = '#808080';
+    ceilBctx.fillRect(0, 0, 256, 256);
+    addNoise(ceilCtx, 256, rng, 0.24);
+    addNoise(ceilBctx, 256, rng, 0.18);
+    // Panel seam lines
+    ceilCtx.strokeStyle = 'rgba(20,18,16,0.55)';
+    ceilCtx.lineWidth = 3;
+    for (let x = 0; x <= 256; x += 64) {
+      ceilCtx.beginPath();
+      ceilCtx.moveTo(x, 0);
+      ceilCtx.lineTo(x, 256);
+      ceilCtx.stroke();
+    }
+    for (let y = 0; y <= 256; y += 64) {
+      ceilCtx.beginPath();
+      ceilCtx.moveTo(0, y);
+      ceilCtx.lineTo(256, y);
+      ceilCtx.stroke();
+    }
+    // Yellowed water stains & damp patches
+    for (let i = 0; i < 9; i++) {
+      const x = rng() * 256;
+      const y = rng() * 256;
+      const r = 18 + rng() * 44;
+      const g = ceilCtx.createRadialGradient(x, y, 2, x, y, r);
+      g.addColorStop(0, i % 3 === 0 ? 'rgba(28,32,24,0.55)' : 'rgba(66,54,32,0.48)');
+      g.addColorStop(0.7, 'rgba(42,36,28,0.22)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ceilCtx.fillStyle = g;
+      ceilCtx.beginPath();
+      ceilCtx.arc(x, y, r, 0, Math.PI * 2);
+      ceilCtx.fill();
+    }
+    // Hairline cracks
+    ceilCtx.strokeStyle = 'rgba(18,16,14,0.65)';
+    ceilCtx.lineWidth = 1.3;
+    for (let i = 0; i < 6; i++) {
+      let cx = rng() * 256;
+      let cy = rng() * 256;
+      ceilCtx.beginPath();
+      ceilCtx.moveTo(cx, cy);
+      for (let s = 0; s < 5; s++) {
+        cx += (rng() - 0.5) * 32;
+        cy += (rng() - 0.5) * 32;
+        ceilCtx.lineTo(cx, cy);
+      }
+      ceilCtx.stroke();
+    }
+  }
+  const ceilingMap = track(finalizeTex(ceilC, true, maxAniso, 2, 2));
+  const ceilingBump = track(finalizeTex(ceilBc, false, maxAniso, 2, 2));
+
+  // 13. Peeling stained interior wall texture
+  const [iwc, iwctx] = makeCanvas(256);
+  {
+    const rng = seeded(1313);
+    iwctx.fillStyle = '#534e47';
+    iwctx.fillRect(0, 0, 256, 256);
+    addNoise(iwctx, 256, rng, 0.2);
+    // Damp rising grime near floor
+    const dg = iwctx.createLinearGradient(0, 140, 0, 256);
+    dg.addColorStop(0, 'rgba(20,18,14,0)');
+    dg.addColorStop(1, 'rgba(20,16,12,0.58)');
+    iwctx.fillStyle = dg;
+    iwctx.fillRect(0, 140, 256, 116);
+    // Subtle peeling streaks
+    for (let i = 0; i < 14; i++) {
+      iwctx.fillStyle = rng() < 0.5 ? 'rgba(34,29,24,0.28)' : 'rgba(92,86,74,0.22)';
+      iwctx.fillRect(rng() * 256, rng() * 190, 8 + rng() * 24, 18 + rng() * 56);
+    }
+  }
+  const interiorWallMap = track(finalizeTex(iwc, true, maxAniso, 2, 1));
+
+  // 14. Blood splatter decal with clean alpha cutout
+  const [blc, blctx] = makeCanvas(128);
+  {
+    const rng = seeded(1414);
+    blctx.clearRect(0, 0, 128, 128);
+    blctx.fillStyle = '#470b0f';
+    for (let i = 0; i < 10; i++) {
+      const a = rng() * Math.PI * 2;
+      const d = rng() * 26;
+      const r = 10 + rng() * 18;
+      blctx.beginPath();
+      blctx.arc(64 + Math.cos(a) * d, 64 + Math.sin(a) * d, r, 0, Math.PI * 2);
+      blctx.fill();
+    }
+    blctx.fillStyle = '#2d0609';
+    for (let i = 0; i < 16; i++) {
+      const a = rng() * Math.PI * 2;
+      const d = 22 + rng() * 34;
+      const r = 2 + rng() * 6;
+      blctx.beginPath();
+      blctx.arc(64 + Math.cos(a) * d, 64 + Math.sin(a) * d, r, 0, Math.PI * 2);
+      blctx.fill();
+    }
+  }
+  const bloodDecalMap = track(new THREE.CanvasTexture(blc));
+  bloodDecalMap.colorSpace = THREE.SRGBColorSpace;
+  bloodDecalMap.needsUpdate = true;
+
+  // 15. Soft smoke puff texture (depthWrite: false particles)
+  const [smc, smctx] = makeCanvas(128);
+  {
+    smctx.clearRect(0, 0, 128, 128);
+    const g = smctx.createRadialGradient(64, 64, 6, 64, 64, 58);
+    g.addColorStop(0, 'rgba(130,130,130,0.68)');
+    g.addColorStop(0.55, 'rgba(72,72,74,0.34)');
+    g.addColorStop(1, 'rgba(40,40,42,0)');
+    smctx.fillStyle = g;
+    smctx.fillRect(0, 0, 128, 128);
+  }
+  const smokeMap = track(new THREE.CanvasTexture(smc));
+  smokeMap.colorSpace = THREE.SRGBColorSpace;
+  smokeMap.needsUpdate = true;
+
+  // 16. Foliage / reed / weed cutout card (alphaTest: 0.4)
+  const [fc, fctx] = makeCanvas(128);
+  {
+    const rng = seeded(1616);
+    fctx.clearRect(0, 0, 128, 128);
+    for (let i = 0; i < 18; i++) {
+      const bx = 18 + rng() * 92;
+      const topX = bx + (rng() - 0.5) * 34;
+      const h = 48 + rng() * 72;
+      fctx.strokeStyle = i % 3 === 0 ? '#4d4a2d' : '#2f3a21';
+      fctx.lineWidth = 5 + rng() * 5;
+      fctx.lineCap = 'round';
+      fctx.beginPath();
+      fctx.moveTo(bx, 126);
+      fctx.quadraticCurveTo((bx + topX) * 0.5, 126 - h * 0.55, topX, 126 - h);
+      fctx.stroke();
+    }
+  }
+  const foliageCutoutMap = track(new THREE.CanvasTexture(fc));
+  foliageCutoutMap.colorSpace = THREE.SRGBColorSpace;
+  foliageCutoutMap.needsUpdate = true;
+
+  // 17. Murky oily asphalt puddle decal
+  const [puc, puctx] = makeCanvas(128);
+  {
+    const rng = seeded(1717);
+    puctx.clearRect(0, 0, 128, 128);
+    for (let i = 0; i < 7; i++) {
+      const x = 64 + (rng() - 0.5) * 30;
+      const y = 64 + (rng() - 0.5) * 26;
+      const r = 20 + rng() * 24;
+      const g = puctx.createRadialGradient(x, y, 4, x, y, r);
+      g.addColorStop(0, 'rgba(18,22,26,0.72)');
+      g.addColorStop(0.75, 'rgba(28,34,38,0.45)');
+      g.addColorStop(1, 'rgba(18,22,26,0)');
+      puctx.fillStyle = g;
+      puctx.beginPath();
+      puctx.arc(x, y, r, 0, Math.PI * 2);
+      puctx.fill();
+    }
+  }
+  const puddleMap = track(new THREE.CanvasTexture(puc));
+  puddleMap.colorSpace = THREE.SRGBColorSpace;
+  puddleMap.needsUpdate = true;
+
   return {
     asphaltMap,
     asphaltBump,
@@ -449,6 +624,13 @@ export function createProceduralTextures(maxAniso: number): TextureBundle {
     mudMap,
     contactShadow,
     ambulanceCross,
+    ceilingMap,
+    ceilingBump,
+    interiorWallMap,
+    bloodDecalMap,
+    smokeMap,
+    foliageCutoutMap,
+    puddleMap,
     dispose: () => {
       for (const t of list) t.dispose();
     },

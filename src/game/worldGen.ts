@@ -54,7 +54,7 @@ export interface PlazaRect {
 }
 
 export interface StarterKitSpot {
-  itemId: 'backpack' | 'pocket_knife' | 'canned_beans' | 'sledgehammer';
+  itemId: 'backpack' | 'pocket_knife' | 'canned_beans';
   count: number;
   x: number;
   y: number;
@@ -820,7 +820,6 @@ export function generateWorld(zones: MicroZoneState[], seed = 42069): WorldData 
     { itemId: 'backpack', count: 1, x: 1666, y: 2198 },
     { itemId: 'pocket_knife', count: 1, x: 1756, y: 2144 },
     { itemId: 'canned_beans', count: 2, x: 1796, y: 2180 },
-    { itemId: 'sledgehammer', count: 1, x: 1626, y: 2150 },
   ];
 
   // Add park benches & corner dumpsters along urban avenues/plazas
@@ -1078,6 +1077,55 @@ export function generateWorld(zones: MicroZoneState[], seed = 42069): WorldData 
         d.insideX = wp.insideX;
         d.insideY = wp.insideY;
       }
+
+      // Urban zoning & multi-floor vertical architecture
+      const isCentral = (zone.col === 1 || zone.col === 2) && (zone.row === 1 || zone.row === 2);
+      const isIndustrial = b.type === 'warehouse' || b.type === 'workshop' || b.type === 'blacksmith';
+      b.zoneKind = isIndustrial ? 'industrial' : isCentral ? 'downtown' : b.type === 'house' || b.type === 'kiosk' ? 'residential' : 'outskirts';
+
+      if (slot.isStarter) {
+        b.floors = 2;
+      } else if (b.type === 'apartment') {
+        b.floors = isCentral ? 3 + (rng() < 0.55 ? 1 : 0) : 2 + (rng() < 0.5 ? 1 : 0);
+      } else if (b.type === 'hospital') {
+        b.floors = 3;
+      } else if (b.type === 'police' || b.type === 'supermarket' || b.type === 'pharmacy') {
+        b.floors = isCentral ? 2 : 1 + (rng() < 0.4 ? 1 : 0);
+      } else if (b.type === 'warehouse') {
+        b.floors = 2;
+      } else if (b.type === 'house') {
+        b.floors = rng() < 0.48 ? 2 : 1;
+      } else {
+        b.floors = 1;
+      }
+
+      if ((b.floors ?? 1) >= 2) {
+        // Place interior stairwell along the east interior side away from main south doors
+        const swW = Math.min(72, Math.max(54, Math.floor(b.w * 0.2)));
+        const swH = Math.min(138, Math.max(106, Math.floor(b.h * 0.44)));
+        const swX = b.x + b.w - swW - 22;
+        const swY = b.y + 24;
+        const stairwells: NonNullable<Building['stairwells']> = [];
+        for (let f = 0; f < (b.floors ?? 1) - 1; f++) {
+          // Alternate climb direction on stacked floors for realistic switchback feel
+          const dir = f % 2 === 0 ? 's' : 'n';
+          stairwells.push({ x: swX, y: swY, w: swW, h: swH, dir, fromFloor: f, toFloor: f + 1 });
+        }
+        b.stairwells = stairwells;
+
+        // Add exterior balcony overlooking the street on starter house, apartments, and some 2-floor houses
+        if (slot.isStarter || b.type === 'apartment' || (b.type === 'house' && rng() < 0.42)) {
+          const balW = Math.min(150, Math.floor(b.w * 0.44));
+          b.balcony = {
+            x: b.x + Math.floor((b.w - balW) * 0.5),
+            y: b.y + b.h,
+            w: balW,
+            h: 46,
+            floor: 1,
+          };
+        }
+      }
+
       buildings.push(b);
       if (slot.isStarter) {
         starterHouseId = b.id;

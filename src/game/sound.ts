@@ -49,6 +49,7 @@ export class SoundFX {
   private droneGain: GainNode | null = null;
   private droneRunning = false;
   private creakTimer: number | null = null;
+  private thunderTimer: number | null = null;
 
   private ensureCtx(): AudioContext | null {
     if (this.muted) return null;
@@ -131,6 +132,29 @@ export class SoundFX {
       nGain.connect(master);
       noise.start();
 
+      // Subtle rain hiss bed (filtered pink-ish white noise)
+      const rainBufLen = ctx.sampleRate * 2;
+      const rainBuf = ctx.createBuffer(1, rainBufLen, ctx.sampleRate);
+      const rData = rainBuf.getChannelData(0);
+      let lastOut = 0;
+      for (let i = 0; i < rainBufLen; i++) {
+        const w = Math.random() * 2 - 1;
+        lastOut = (lastOut + 0.08 * w) / 1.08;
+        rData[i] = lastOut * 2.2;
+      }
+      const rainSrc = ctx.createBufferSource();
+      rainSrc.buffer = rainBuf;
+      rainSrc.loop = true;
+      const rFilt = ctx.createBiquadFilter();
+      rFilt.type = 'highpass';
+      rFilt.frequency.setValueAtTime(920, now);
+      const rGain = ctx.createGain();
+      rGain.gain.setValueAtTime(0.16, now);
+      rainSrc.connect(rFilt);
+      rFilt.connect(rGain);
+      rGain.connect(master);
+      rainSrc.start();
+
       this.droneRunning = true;
       // Occasional distant eerie wooden creak / groan while menu ambience runs
       if (this.creakTimer !== null) window.clearInterval(this.creakTimer);
@@ -140,8 +164,130 @@ export class SoundFX {
           this.playDistantCreak();
         }
       }, 4800);
+      if (this.thunderTimer !== null) window.clearInterval(this.thunderTimer);
+      this.thunderTimer = window.setInterval(() => {
+        if (!this.droneRunning || this.muted || !this.ctx) return;
+        if (Math.random() < 0.35) {
+          this.playDistantThunder();
+        }
+      }, 11500);
     } catch {
       // Ignore autoplay blocks gracefully
+    }
+  }
+
+  private playDistantThunder(): void {
+    const ctx = this.ctx;
+    if (!ctx || this.muted) return;
+    try {
+      const now = ctx.currentTime;
+      const dur = 2.6;
+      const bl = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, bl, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      let acc = 0;
+      for (let i = 0; i < bl; i++) {
+        acc = acc * 0.92 + (Math.random() * 2 - 1) * 0.2;
+        data[i] = acc * Math.pow(1 - i / bl, 0.85);
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(165, now);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.14, now + 0.3);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      src.connect(lp);
+      lp.connect(g);
+      g.connect(ctx.destination);
+      src.start(now);
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Plays a positional 3D Web Audio sound using PannerNode relative to listener position & yaw.
+   */
+  public playSpatial(
+    kind: SoundKind,
+    srcX: number,
+    srcZ: number,
+    listenerX: number,
+    listenerZ: number,
+    listenerYaw: number,
+    volumeScale = 1.0
+  ): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || this.muted) return;
+    const dx = (srcX - listenerX) * 0.04;
+    const dz = (srcZ - listenerZ) * 0.04;
+    const dist = Math.hypot(dx, dz);
+    if (dist > 48) return;
+    try {
+      const panner = ctx.createPanner();
+      panner.panningModel = 'HRTF';
+      panner.distanceModel = 'inverse';
+      panner.refDistance = 3.0;
+      panner.maxDistance = 46;
+      panner.rolloffFactor = 1.25;
+      // Rotate world delta into listener local space
+      const cos = Math.cos(-listenerYaw);
+      const sin = Math.sin(-listenerYaw);
+      const lx = dx * sin - dz * cos;
+      const lz = dx * cos + dz * sin;
+      panner.positionX.value = lx;
+      panner.positionY.value = 0;
+      panner.positionZ.value = lz;
+
+      const gain = ctx.createGain();
+      const att = Math.max(0.04, Math.min(1, 1 - dist / 46)) * volumeScale;
+      gain.gain.value = att;
+      panner.connect(gain);
+      gain.connect(ctx.destination);
+
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      osc.connect(panner);
+      if (kind === 'zombie_groan') {
+        osc.type = 'sawtooth';
+        const base = 60 + Math.random() * 24;
+        osc.frequency.setValueAtTime(base, now);
+        osc.frequency.linearRampToValueAtTime(base * 0.68, now + 0.55);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.11 * att, now + 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+        osc.start(now);
+        osc.stop(now + 0.6);
+      } else if (kind === 'wood_bash') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(112, now);
+        osc.frequency.exponentialRampToValueAtTime(38, now + 0.14);
+        gain.gain.setValueAtTime(0.18 * att, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+        osc.start(now);
+        osc.stop(now + 0.17);
+      } else if (kind === 'alarm' || kind === 'ring') {
+        osc.type = kind === 'alarm' ? 'square' : 'sine';
+        osc.frequency.setValueAtTime(kind === 'alarm' ? 880 : 1240, now);
+        osc.frequency.setValueAtTime(kind === 'alarm' ? 660 : 1480, now + 0.12);
+        gain.gain.setValueAtTime(0.12 * att, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+        osc.start(now);
+        osc.stop(now + 0.3);
+      } else {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(140, now);
+        osc.frequency.exponentialRampToValueAtTime(52, now + 0.12);
+        gain.gain.setValueAtTime(0.1 * att, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        osc.start(now);
+        osc.stop(now + 0.15);
+      }
+    } catch {
+      // ignore panner issues
     }
   }
 
@@ -189,6 +335,10 @@ export class SoundFX {
     if (this.creakTimer !== null) {
       window.clearInterval(this.creakTimer);
       this.creakTimer = null;
+    }
+    if (this.thunderTimer !== null) {
+      window.clearInterval(this.thunderTimer);
+      this.thunderTimer = null;
     }
     if (!this.droneGain || !this.ctx) {
       this.droneRunning = false;

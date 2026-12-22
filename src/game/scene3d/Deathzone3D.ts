@@ -25,14 +25,22 @@ import { RenderContextState } from '../renderer';
 import {
   ACTIVE_RADIUS_M,
   CameraMode,
+  FP_PITCH_LIMIT,
   hashRand,
-  PLAYER_EYE_HEIGHT,
+  PLAYER_EYE_CROUCH,
+  PLAYER_EYE_STAND,
   SCALE,
   SHADOW_FRUSTUM_M,
   to2dx,
   to2dy,
   toWx,
   toWz,
+  Y_DECAL,
+  Y_FLOOR,
+  Y_GROUND,
+  Y_LANE_MARK,
+  Y_ROAD,
+  Y_SIDEWALK,
 } from './constants';
 import { createProceduralTextures, TextureBundle } from './textures';
 import {
@@ -51,10 +59,12 @@ import {
   createStructureRig,
   createSurvivorRig,
   createVehicleRig,
+  createViewmodelRig,
   createZombieRig,
   MaterialLib,
   PlatformRig,
   VehicleRig,
+  ViewmodelRig,
 } from './models';
 
 const _vec3 = new THREE.Vector3();
@@ -65,11 +75,20 @@ const _euler = new THREE.Euler();
 const _scale = new THREE.Vector3();
 const _color = new THREE.Color();
 const _ndc = new THREE.Vector2();
+const _zeroNdc = new THREE.Vector2(0, 0);
+const _fwdTmp = new THREE.Vector3();
+const _rightTmp = new THREE.Vector3();
 const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _skyDay = new THREE.Color(0x4a5054);
 const _skyDusk = new THREE.Color(0x3a2324);
 const _skyNight = new THREE.Color(0x0b0e14);
 const _skyCurr = new THREE.Color();
+
+export type CenterHit =
+  | { kind: 'breakable_wall'; id: string; distance: number; point: THREE.Vector3 }
+  | { kind: 'zombie'; id: string; distance: number; point: THREE.Vector3 }
+  | { kind: 'door'; id: string; buildingId: string; distance: number; point: THREE.Vector3 }
+  | { kind: 'prop'; id: string; distance: number; point: THREE.Vector3 };
 
 export class Deathzone3D {
   public readonly container: HTMLElement;
@@ -89,15 +108,21 @@ export class Deathzone3D {
   private flashlightCone: THREE.Mesh;
   private fog: THREE.FogExp2;
   private streetPointLights: THREE.PointLight[] = [];
+  private indoorLampLight: THREE.PointLight;
   private streetlightPositions: THREE.Vector3[] = [];
   private streetlightBulbs: THREE.Mesh[] = [];
   private lightningTimer = 14;
   private lightningFlash = 0;
 
-  // Weather: 3D rain streaks
+  // Weather: 3D rain streaks & floating ash particles
   private rainLines: THREE.LineSegments;
   private rainPositions: Float32Array;
   private readonly rainCount = 480;
+  private ashPoints: THREE.Points;
+  private ashPositions: Float32Array;
+  private readonly ashCount = 160;
+  private smokePuffs: Array<{ mesh: THREE.Mesh; life: number; maxLife: number; vx: number; vy: number; vz: number }> = [];
+  private smokeTimer = 0;
 
   // Water shader uniforms
   private waterUniforms = { uTime: { value: 0 }, uSkyColor: { value: new THREE.Color(0x1f2a2d) } };
@@ -120,17 +145,25 @@ export class Deathzone3D {
   private projMeshes = new Map<string, THREE.Mesh>();
   private waveMeshes: THREE.Mesh[] = [];
   private playerRig: CharacterRig;
+  private viewmodel: ViewmodelRig;
   private buildPreviewMesh: THREE.Mesh;
   private particleInst: THREE.InstancedMesh;
   private particleDummy = new THREE.Object3D();
 
-  // Tree/prop tracking for felled trees
+  // Tree/prop tracking for felled trees & gentle wind sway
   private propGroups = new Map<string, THREE.Group>();
+  private treeCanopies: Array<{ group: THREE.Group; phase: number }> = [];
 
-  // Camera state
-  public cameraMode: CameraMode = 'third';
+  // Mandatory First-Person Camera + Viewmodel sway/bob state
+  public cameraMode: CameraMode = 'first';
   public firstPersonYaw = 0;
   public firstPersonPitch = 0;
+  private lastCamYaw = 0;
+  private lastCamPitch = 0;
+  private vmSwayX = 0;
+  private vmSwayY = 0;
+  private vmBobTime = 0;
+  private eyeHeightCurr = PLAYER_EYE_STAND;
   private thirdDist = 17.5;
   private camPosCurr = new THREE.Vector3();
   private camLookCurr = new THREE.Vector3();
@@ -185,6 +218,7 @@ export class Deathzone3D {
     this.scene.background = new THREE.Color(0x16191f);
 
     this.camera = new THREE.PerspectiveCamera(58, 16 / 9, 0.12, 220);
+    this.camera.rotation.order = 'YXZ';
 
     // Procedural studio environment for PBR metals/glass
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -238,12 +272,14 @@ export class Deathzone3D {
     this.flashlightCone.visible = false;
     this.scene.add(this.flashlightCone);
 
-    // Pool of 3 dynamic streetlight PointLights moved to nearest active poles
+    // Pool of 3 dynamic streetlight PointLights moved to nearest active poles + 1 flickering indoor ceiling lamp light
     for (let i = 0; i < 3; i++) {
       const pl = new THREE.PointLight(0xffcf86, 0, 26, 1.45);
       this.scene.add(pl);
       this.streetPointLights.push(pl);
     }
+    this.indoorLampLight = new THREE.PointLight(0xd9e0c8, 0, 14, 1.6);
+    this.scene.add(this.indoorLampLight);
 
     // Rain particle streaks
     this.rainPositions = new Float32Array(this.rainCount * 6);
@@ -267,6 +303,22 @@ export class Deathzone3D {
     this.rainLines.frustumCulled = false;
     this.scene.add(this.rainLines);
 
+    // Floating ash / dust motes
+    this.ashPositions = new Float32Array(this.ashCount * 3);
+    for (let i = 0; i < this.ashCount; i++) {
+      this.ashPositions[i * 3] = (Math.random() - 0.5) * 36;
+      this.ashPositions[i * 3 + 1] = Math.random() * 8;
+      this.ashPositions[i * 3 + 2] = (Math.random() - 0.5) * 36;
+    }
+    const ashGeo = new THREE.BufferGeometry();
+    ashGeo.setAttribute('position', new THREE.BufferAttribute(this.ashPositions, 3));
+    this.ashPoints = new THREE.Points(
+      ashGeo,
+      new THREE.PointsMaterial({ color: 0x9ca3af, size: 0.08, transparent: true, opacity: 0.45, depthWrite: false })
+    );
+    this.ashPoints.frustumCulled = false;
+    this.scene.add(this.ashPoints);
+
     // Pooled 3D particle bursts (blood/wood/sparks)
     this.particleInst = new THREE.InstancedMesh(
       new THREE.BoxGeometry(0.14, 0.14, 0.14),
@@ -287,6 +339,11 @@ export class Deathzone3D {
 
     this.scene.add(this.staticGroup);
     this.scene.add(this.dynamicGroup);
+
+    // Attach 3D camera-mounted viewmodel (arms + equipped item) to camera
+    this.viewmodel = createViewmodelRig(this.mats);
+    this.camera.add(this.viewmodel.root);
+    this.scene.add(this.camera);
 
     this.playerRig = createPlayerRig(this.mats);
     this.scene.add(this.playerRig.root);
@@ -380,6 +437,7 @@ export class Deathzone3D {
     this.lootMeshes.clear();
     this.projMeshes.clear();
     this.propGroups.clear();
+    this.treeCanopies = [];
     this.platformRigs.clear();
     this.lowPassageMeshes.clear();
     this.breakableWallRigs.clear();
@@ -476,15 +534,22 @@ export class Deathzone3D {
     for (const pl of plazas) {
       const pw = pl.w * SCALE;
       const pd = pl.h * SCALE;
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(pw, 0.06, pd), this.mats.sidewalk);
-      mesh.position.set(toWx(pl.x + pl.w * 0.5), 0.015, toWz(pl.y + pl.h * 0.5));
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(pw, Y_SIDEWALK, pd), this.mats.sidewalk);
+      mesh.position.set(toWx(pl.x + pl.w * 0.5), Y_SIDEWALK * 0.5, toWz(pl.y + pl.h * 0.5));
       mesh.receiveShadow = true;
       this.staticGroup.add(mesh);
     }
   }
 
   private buildRoads(roads: RoadSegment[]): void {
-    const lineMat = new THREE.MeshBasicMaterial({ color: 0x6b6040, transparent: true, opacity: 0.55 });
+    const lineMat = new THREE.MeshBasicMaterial({
+      color: 0x6b6040,
+      transparent: true,
+      opacity: 0.58,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
     for (const r of roads) {
       const rw = r.w * SCALE;
       const rd = r.h * SCALE;
@@ -492,25 +557,50 @@ export class Deathzone3D {
       const cx = toWx(r.x + r.w * 0.5);
       const cz = toWz(r.y + r.h * 0.5);
 
-      // Sidewalk curb slightly wider and lower/cleanly separated
-      const swW = isH ? rw + 1.0 : rw + 2.4;
-      const swD = isH ? rd + 2.4 : rd + 1.0;
-      const swGeo = new THREE.BoxGeometry(swW, 0.12, swD);
-      tileBoxTopUVs(swGeo, swW, swD, 5.5);
-      const sw = new THREE.Mesh(swGeo, this.mats.sidewalk);
-      sw.position.set(cx, 0.01, cz);
-      sw.receiveShadow = true;
-      this.staticGroup.add(sw);
+      // Raised sidewalk curbs flanking both sides of asphalt road (top strictly at Y_SIDEWALK = 0.15m)
+      const swDepth = 3.0;
+      if (isH) {
+        for (const side of [-1, 1]) {
+          const swGeo = new THREE.BoxGeometry(rw + 1.2, Y_SIDEWALK, swDepth);
+          tileBoxTopUVs(swGeo, rw + 1.2, swDepth, 5.5);
+          const sw = new THREE.Mesh(swGeo, this.mats.sidewalk);
+          sw.position.set(cx, Y_SIDEWALK * 0.5, cz + side * (rd * 0.5 + swDepth * 0.5));
+          sw.receiveShadow = true;
+          this.staticGroup.add(sw);
+        }
+      } else {
+        for (const side of [-1, 1]) {
+          const swGeo = new THREE.BoxGeometry(swDepth, Y_SIDEWALK, rd + 1.2);
+          tileBoxTopUVs(swGeo, swDepth, rd + 1.2, 5.5);
+          const sw = new THREE.Mesh(swGeo, this.mats.sidewalk);
+          sw.position.set(cx + side * (rw * 0.5 + swDepth * 0.5), Y_SIDEWALK * 0.5, cz);
+          sw.receiveShadow = true;
+          this.staticGroup.add(sw);
+        }
+      }
 
-      // Wet cracked asphalt deck raised above sidewalk by >= 0.02
-      const deckGeo = new THREE.BoxGeometry(rw, 0.05, rd);
-      tileBoxTopUVs(deckGeo, rw, rd, 7.0);
+      // Asphalt roadway seated strictly at Y_ROAD = 0.03m (no Z-fighting with grass y=0 or sidewalk y=0.15)
+      const deckGeo = new THREE.PlaneGeometry(rw, rd);
+      const uv = deckGeo.attributes.uv as THREE.BufferAttribute;
+      for (let i = 0; i < uv.count; i++) {
+        uv.setXY(i, uv.getX(i) * Math.max(1, rw / 7), uv.getY(i) * Math.max(1, rd / 7));
+      }
       const deck = new THREE.Mesh(deckGeo, this.mats.asphalt);
-      deck.position.set(cx, 0.045, cz);
+      deck.rotation.x = -Math.PI / 2;
+      deck.position.set(cx, Y_ROAD, cz);
       deck.receiveShadow = true;
       this.staticGroup.add(deck);
 
-      // Faded dirty yellow dashed center line
+      // Oily street puddles on asphalt
+      if (hashRand(cx + cz) > 0.35) {
+        const pud = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 2.2), this.mats.puddle);
+        pud.rotation.x = -Math.PI / 2;
+        pud.rotation.z = hashRand(cx * 3) * Math.PI;
+        pud.position.set(cx + (hashRand(cz) - 0.5) * (isH ? rw * 0.5 : rw * 0.25), Y_LANE_MARK - 0.005, cz + (hashRand(cx) - 0.5) * (isH ? rd * 0.25 : rd * 0.5));
+        this.staticGroup.add(pud);
+      }
+
+      // Faded dirty yellow dashed center line strictly at Y_LANE_MARK = 0.045m
       const segLen = isH ? rw : rd;
       const count = Math.max(1, Math.floor(segLen / 5.5));
       for (let i = 0; i < count; i++) {
@@ -521,7 +611,7 @@ export class Deathzone3D {
           lineMat
         );
         dash.rotation.x = -Math.PI / 2;
-        dash.position.set(isH ? cx + offset : cx, 0.075, isH ? cz : cz + offset);
+        dash.position.set(isH ? cx + offset : cx, Y_LANE_MARK, isH ? cz : cz + offset);
         this.staticGroup.add(dash);
       }
     }
@@ -676,18 +766,22 @@ export class Deathzone3D {
     }
 
     if (grass.length > 0) {
-      const geo = new THREE.ConeGeometry(0.24, 0.75, 4);
-      const im = new THREE.InstancedMesh(geo, new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.96 }), grass.length);
+      // Crossed alpha-cutout weed/reed cards (alphaTest: 0.4, DoubleSide) seated flush on ground y = Y_GROUND
+      const geo = new THREE.PlaneGeometry(0.95, 1.05);
+      geo.translate(0, 0.525, 0);
+      const im = new THREE.InstancedMesh(geo, this.mats.foliageCutout, grass.length * 2);
       grass.forEach((gr, i) => {
         const isReed = gr.kind === 'reeds';
-        _scale.set(isReed ? 0.6 : 1.0, isReed ? 1.45 : 0.7 + gr.scale * 0.4, isReed ? 0.6 : 1.0);
-        _euler.set((hashRand(i) - 0.5) * 0.2, gr.angle, (hashRand(i + 5) - 0.5) * 0.2);
-        _quat.setFromEuler(_euler);
-        _vec3.set(toWx(gr.x), isReed ? 0.5 : 0.26, toWz(gr.y));
-        _mat4.compose(_vec3, _quat, _scale);
-        im.setMatrixAt(i, _mat4);
-        _color.setHex(isReed ? 0x4b4a30 : 0x3b4228);
-        im.setColorAt(i, _color);
+        const sy = isReed ? 1.45 : 0.65 + gr.scale * 0.38;
+        const sx = isReed ? 0.85 : 0.9 + gr.scale * 0.3;
+        for (let cross = 0; cross < 2; cross++) {
+          _scale.set(sx, sy, 1);
+          _euler.set(0, gr.angle + cross * (Math.PI * 0.5), 0);
+          _quat.setFromEuler(_euler);
+          _vec3.set(toWx(gr.x), Y_GROUND, toWz(gr.y));
+          _mat4.compose(_vec3, _quat, _scale);
+          im.setMatrixAt(i * 2 + cross, _mat4);
+        }
       });
       im.computeBoundingSphere();
       this.staticGroup.add(im);
@@ -753,33 +847,37 @@ export class Deathzone3D {
 
       if (p.kind === 'tree' || p.kind === 'pine') {
         const g = new THREE.Group();
-        g.position.set(wx, 0, wz);
+        g.position.set(wx, Y_GROUND, wz);
         const sc = p.scale ?? 1;
         g.scale.setScalar(sc * (0.92 + hashRand(p.x) * 0.24));
         const trunk = new THREE.Mesh(trunkGeo, this.mats.bark);
         trunk.position.y = 1.6;
         trunk.castShadow = true;
         g.add(trunk);
+        const canopyGroup = new THREE.Group();
+        canopyGroup.position.y = 3.2;
         if (p.kind === 'pine') {
           const c1 = new THREE.Mesh(pineGeo, this.mats.leafDark);
-          c1.position.y = 3.8;
+          c1.position.y = 0.6;
           c1.castShadow = true;
           const c2 = new THREE.Mesh(pineGeo, this.mats.leafOlive);
           c2.scale.setScalar(0.72);
-          c2.position.y = 5.4;
+          c2.position.y = 2.2;
           c2.castShadow = true;
-          g.add(c1, c2);
+          canopyGroup.add(c1, c2);
         } else {
           const c1 = new THREE.Mesh(canopyGeo, this.mats.leafOlive);
-          c1.position.y = 3.9;
+          c1.position.y = 0.7;
           c1.scale.set(1.15, 0.85, 1.05);
           c1.castShadow = true;
           const c2 = new THREE.Mesh(canopyGeo, this.mats.leafDark);
           c2.scale.setScalar(0.72);
-          c2.position.set(0.65, 4.6, 0.4);
+          c2.position.set(0.65, 1.4, 0.4);
           c2.castShadow = true;
-          g.add(c1, c2);
+          canopyGroup.add(c1, c2);
         }
+        g.add(canopyGroup);
+        this.treeCanopies.push({ group: canopyGroup, phase: p.x * 0.013 + p.y * 0.019 });
         this.staticGroup.add(g);
         this.propGroups.set(p.id, g);
         continue;
@@ -905,11 +1003,11 @@ export class Deathzone3D {
     if (flashActive) {
       const fx = Math.cos(state.player.angle);
       const fz = Math.sin(state.player.angle);
-      const flicker = state.player.flashlightBattery < 18 && Math.sin(state.elapsed * 37) > 0.3 ? 0.35 : 1.0;
-      this.flashlight.intensity = 6.2 * flicker;
-      const originX = this.cameraMode === 'first' ? this.camera.position.x : px + fx * 0.4;
-      const originY = this.cameraMode === 'first' ? this.camera.position.y - 0.16 : 1.45;
-      const originZ = this.cameraMode === 'first' ? this.camera.position.z : pz + fz * 0.4;
+      const flicker = state.player.flashlightBattery < 18 && Math.sin(state.elapsed * 37) > 0.3 ? 0.3 : 1.0;
+      this.flashlight.intensity = 7.4 * flicker;
+      const originX = this.cameraMode === 'first' ? this.camera.position.x + fx * 0.25 : px + fx * 0.4;
+      const originY = this.cameraMode === 'first' ? this.camera.position.y - 0.14 : 1.45;
+      const originZ = this.cameraMode === 'first' ? this.camera.position.z + fz * 0.25 : pz + fz * 0.4;
       this.flashlight.position.set(originX, originY, originZ);
       this.flashlight.target.position.set(
         originX + fx * 14,
@@ -919,24 +1017,35 @@ export class Deathzone3D {
       this.flashlightCone.visible = true;
       this.flashlightCone.position.set(originX, originY, originZ);
       this.flashlightCone.lookAt(this.flashlight.target.position);
+      if (this.viewmodel.flashLens) {
+        (this.viewmodel.flashLens.material as THREE.MeshBasicMaterial).color.setHex(flicker < 0.5 ? 0x6b5c3b : 0xfff3c4);
+      }
     } else {
       this.flashlight.intensity = 0;
       this.flashlightCone.visible = false;
+      if (this.viewmodel.flashLens) {
+        (this.viewmodel.flashLens.material as THREE.MeshBasicMaterial).color.setHex(0x27272a);
+      }
     }
 
-    // 5. Move 3 streetlight PointLights to closest poles + flicker
+    // 4b. Animate camera-attached 3D viewmodel (sway, bob, attack swing, shove, drink/heal, flashlight raise)
+    this.updateViewmodel(state, held, speed, crouchT, dt);
+
+    // 5. Move 3 streetlight PointLights to closest poles + flicker + living trees wind sway
     this.updateStreetlights(state.elapsed);
+    this.updateWindAndAtmosphere(state, dt);
 
     // 6. Animate rain streaks around camera
     this.updateRain(dt);
 
-    // 7. Distance culling & building roof/door/furniture sync
+    // 7. Distance culling & building roof/ceiling/door/furniture sync
     this.cullTimer -= dt;
     const doCull = this.cullTimer <= 0;
     if (doCull) this.cullTimer = 0.25;
 
     const camWx = this.camera.position.x;
     const camWz = this.camera.position.z;
+    let bestLamp: { pos: THREE.Vector3; dist: number; phase: number } | null = null;
 
     for (const rig of this.buildingRigs) {
       const dist = Math.hypot(rig.centerWx - camWx, rig.centerWz - camWz);
@@ -944,7 +1053,7 @@ export class Deathzone3D {
       rig.root.visible = vis;
       if (!vis) continue;
 
-      // Dynamic roof hide in 3rd-person view when player is inside (instant cut on first frame so interior is clear)
+      // Permanent ceilings & roofs in mandatory 1st-person mode (never hidden!)
       const shouldHideRoof =
         this.cameraMode === 'third' &&
         playerInside &&
@@ -953,7 +1062,7 @@ export class Deathzone3D {
       for (const rm of rig.roofMats) {
         rm.opacity = shouldHideRoof ? 0.0 : THREE.MathUtils.damp(rm.opacity, targetOp, 14, dt);
       }
-      rig.roof.visible = rig.roofMats[0].opacity > 0.03;
+      rig.roof.visible = this.cameraMode === 'first' || rig.roofMats[0].opacity > 0.03;
 
       // Real hinged rotating doors
       for (const dr of rig.doors) {
@@ -970,25 +1079,46 @@ export class Deathzone3D {
         if (fm) fm.visible = !f.disassembled;
       }
 
+      // Flickering indoor hanging lamps
+      for (const lamp of rig.ceilingLamps) {
+        const fWave = Math.sin(state.elapsed * 21 + lamp.phase) * Math.cos(state.elapsed * 7 + lamp.phase);
+        const on = fWave > -0.35;
+        (lamp.bulb.material as THREE.MeshBasicMaterial).color.setHex(on ? 0xd9e0c8 : 0x2b2926);
+        const ld = Math.hypot(lamp.pos.x - camWx, lamp.pos.z - camWz);
+        if (on && ld < 18 && (!bestLamp || ld < bestLamp.dist)) {
+          bestLamp = { pos: lamp.pos, dist: ld, phase: lamp.phase };
+        }
+      }
+
       // Blacksmith forge flicker & starter house CRT TV static glow
       if (rig.forgeFlame && rig.specialLight) {
         const f = 0.86 + Math.sin(state.elapsed * 14 + rig.centerWx) * 0.14;
         rig.forgeFlame.scale.set(1, f, 1);
-        rig.specialLight.intensity = 4.6 + Math.sin(state.elapsed * 11) * 0.9;
+        rig.specialLight.intensity = 5.4 + Math.sin(state.elapsed * 11) * 1.1;
       }
       if (rig.tvScreen && rig.specialLight) {
         const tv = 0.8 + Math.sin(state.elapsed * 33) * 0.25;
-        rig.specialLight.intensity = 4.2 + tv;
+        rig.specialLight.intensity = 4.6 + tv;
       }
     }
 
-    // Campsite flames
+    if (bestLamp) {
+      this.indoorLampLight.position.copy(bestLamp.pos);
+      this.indoorLampLight.intensity = 3.2 + Math.sin(state.elapsed * 28 + bestLamp.phase) * 0.6;
+    } else {
+      this.indoorLampLight.intensity = 0;
+    }
+
+    // Campsite flames & rising smoke
     for (const cr of this.campsiteRigs) {
       const lit = cr.site.fireLit;
       cr.flame.visible = lit;
       if (lit) {
         cr.flame.scale.set(1, 0.85 + Math.sin(state.elapsed * 15) * 0.2, 1);
-        cr.fireLight.intensity = 3.2 + Math.sin(state.elapsed * 12) * 0.6;
+        cr.fireLight.intensity = 3.6 + Math.sin(state.elapsed * 12) * 0.7;
+        if (this.smokeTimer <= 0 && Math.hypot(toWx(cr.site.fireX) - camWx, toWz(cr.site.fireY) - camWz) < 42) {
+          this.spawnSmokePuff(toWx(cr.site.fireX), 0.75, toWz(cr.site.fireY));
+        }
       } else {
         cr.fireLight.intensity = 0;
       }
@@ -1056,14 +1186,24 @@ export class Deathzone3D {
 
     const crouchT = state.player.crouchT ?? 0;
     const playerZ = state.player.z ?? 0;
+    const insideFloorOffset = state.buildings.some((b) => isInsideBuilding(state.player.x, state.player.y, b)) ? Y_FLOOR : 0;
     if (this.cameraMode === 'first') {
-      const shake = (state.shakeX + state.shakeY) * 0.008;
-      const eyeY = playerZ + PLAYER_EYE_HEIGHT - crouchT * 0.76;
-      this.camera.position.set(px + shake, eyeY, pz);
-      const lx = px + Math.cos(state.player.angle) * Math.cos(this.firstPersonPitch) * 12;
-      const ly = eyeY + Math.sin(this.firstPersonPitch) * 12;
-      const lz = pz + Math.sin(state.player.angle) * Math.cos(this.firstPersonPitch) * 12;
-      this.camera.lookAt(lx, ly, lz);
+      const targetEye = PLAYER_EYE_STAND + (PLAYER_EYE_CROUCH - PLAYER_EYE_STAND) * crouchT;
+      this.eyeHeightCurr = THREE.MathUtils.damp(this.eyeHeightCurr, targetEye, 13, dt);
+      const landBounce = (state.player.landBounce ?? 0) * 0.22;
+      const speed = Math.hypot(state.player.vx, state.player.vy);
+      const bobY = speed > 10 && state.player.onGround
+        ? Math.sin(this.vmBobTime * 2) * (state.player.isSprinting ? 0.055 : 0.028)
+        : Math.sin(state.elapsed * 1.4) * 0.008;
+      const shakeX = state.shakeX * 0.012;
+      const shakeY = state.shakeY * 0.012;
+      const eyeY = insideFloorOffset + playerZ + this.eyeHeightCurr + bobY - landBounce;
+      this.firstPersonPitch = THREE.MathUtils.clamp(this.firstPersonPitch, -FP_PITCH_LIMIT, FP_PITCH_LIMIT);
+      // Map 2D angle (cos, sin) -> Y-up right-handed yaw where camera forward (0,0,-1) = (-sin(yaw), 0, -cos(yaw))
+      this.firstPersonYaw = Math.atan2(-Math.cos(state.player.angle), -Math.sin(state.player.angle));
+      this.camera.position.set(px + shakeX, eyeY + shakeY, pz);
+      this.camera.rotation.order = 'YXZ';
+      this.camera.rotation.set(this.firstPersonPitch, this.firstPersonYaw, 0, 'YXZ');
       return;
     }
 
@@ -1134,6 +1274,158 @@ export class Deathzone3D {
     attr.needsUpdate = true;
   }
 
+  private updateViewmodel(
+    state: RenderContextState,
+    held: import('../types').ItemId | null,
+    speed: number,
+    crouchT: number,
+    dt: number
+  ): void {
+    const show = state.showPlayer && this.cameraMode === 'first';
+    this.viewmodel.root.visible = show;
+    if (!show) return;
+
+    this.viewmodel.setItem(held);
+
+    // 1. Camera inertia sway
+    const dyaw = state.player.angle - this.lastCamYaw;
+    const dpitch = this.firstPersonPitch - this.lastCamPitch;
+    this.lastCamYaw = state.player.angle;
+    this.lastCamPitch = this.firstPersonPitch;
+    const targetSwayX = THREE.MathUtils.clamp(-dyaw * 0.45, -0.06, 0.06);
+    const targetSwayY = THREE.MathUtils.clamp(-dpitch * 0.45, -0.05, 0.05);
+    this.vmSwayX = THREE.MathUtils.damp(this.vmSwayX, targetSwayX, 10, dt);
+    this.vmSwayY = THREE.MathUtils.damp(this.vmSwayY, targetSwayY, 10, dt);
+
+    // 2. Locomotion figure-8 bob + landing bounce
+    const moving = speed > 10 && state.player.onGround;
+    const bobFreq = state.player.isSprinting ? 7.8 : crouchT > 0.4 ? 3.5 : 5.4;
+    this.vmBobTime += dt * (moving ? bobFreq : 1.3);
+    const amp = moving ? (state.player.isSprinting ? 0.032 : crouchT > 0.4 ? 0.01 : 0.018) : 0.004;
+    const bx = Math.cos(this.vmBobTime) * amp;
+    const by = Math.sin(this.vmBobTime * 2) * amp - (state.player.landBounce ?? 0) * 0.09;
+
+    // 3. Attack swing (windup -> slash/slam -> recovery)
+    let swingRotX = 0;
+    let swingRotZ = 0;
+    let swingPosZ = 0;
+    let swingPosX = 0;
+    if (state.player.attackTimer > 0 && state.player.attackDuration > 0) {
+      const p = 1 - state.player.attackTimer / state.player.attackDuration; // 0..1
+      if (p < 0.25) {
+        const w = p / 0.25;
+        swingRotX = w * 0.55;
+        swingRotZ = -w * 0.35;
+      } else if (p < 0.58) {
+        const s = (p - 0.25) / 0.33;
+        swingRotX = 0.55 - s * 1.95;
+        swingRotZ = -0.35 + s * 0.9;
+        swingPosZ = -s * 0.16;
+        swingPosX = -s * 0.12;
+      } else {
+        const r = (p - 0.58) / 0.42;
+        swingRotX = -1.4 * (1 - r);
+        swingRotZ = 0.55 * (1 - r);
+        swingPosZ = -0.16 * (1 - r);
+        swingPosX = -0.12 * (1 - r);
+      }
+    }
+
+    // 4. Use / drink / eat / heal tilt toward camera
+    let useTilt = 0;
+    let useLift = 0;
+    if ((state.player.useAnimTimer ?? 0) > 0) {
+      const u = Math.min(1, (state.player.useAnimTimer ?? 0) / 0.45);
+      const pulse = Math.sin(u * Math.PI);
+      useTilt = pulse * 0.85;
+      useLift = pulse * 0.16;
+    }
+
+    // 5. Flashlight raised slightly toward center-right
+    const isFlash = held === 'flashlight';
+    const rBaseX = isFlash ? 0.24 : 0.32;
+    const rBaseY = isFlash ? -0.2 : -0.29;
+    this.viewmodel.rightArm.position.set(rBaseX + this.vmSwayX + bx + swingPosX, rBaseY + this.vmSwayY + by + useLift, -0.44 + swingPosZ);
+    this.viewmodel.rightArm.rotation.set(swingRotX + useTilt * 0.7, useTilt * 0.35, swingRotZ);
+
+    // 6. Left arm shove thrust (Clic derecho)
+    const shoveT = state.player.shoveTimer ?? 0;
+    const shovePulse = shoveT > 0 ? Math.sin(Math.min(1, shoveT / 0.28) * Math.PI) : 0;
+    this.viewmodel.leftArm.position.set(
+      -0.34 + this.vmSwayX - bx * 0.6 + shovePulse * 0.14,
+      -0.34 + this.vmSwayY - by * 0.5 + shovePulse * 0.14,
+      -0.46 - shovePulse * 0.32
+    );
+    this.viewmodel.leftArm.rotation.set(shovePulse * 0.35, -shovePulse * 0.25, 0);
+  }
+
+  private spawnSmokePuff(x: number, y: number, z: number): void {
+    if (this.smokePuffs.length >= 24) return;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.9), this.mats.smoke.clone());
+    mesh.position.set(x + (Math.random() - 0.5) * 0.25, y, z + (Math.random() - 0.5) * 0.25);
+    this.dynamicGroup.add(mesh);
+    this.smokePuffs.push({
+      mesh,
+      life: 2.6,
+      maxLife: 2.6,
+      vx: (Math.random() - 0.5) * 0.35 + 0.15,
+      vy: 0.75 + Math.random() * 0.35,
+      vz: (Math.random() - 0.5) * 0.25,
+    });
+  }
+
+  private updateWindAndAtmosphere(state: RenderContextState, dt: number): void {
+    const cx = this.camera.position.x;
+    const cz = this.camera.position.z;
+    const t = state.elapsed;
+
+    // Gentle wind sway on tree canopies near player
+    for (let i = 0; i < this.treeCanopies.length; i++) {
+      const tc = this.treeCanopies[i];
+      tc.group.rotation.z = Math.sin(t * 1.15 + tc.phase) * 0.032;
+      tc.group.rotation.x = Math.cos(t * 0.9 + tc.phase * 1.3) * 0.022;
+    }
+
+    // Floating ash / dust motes drifting across viewport
+    const ashAttr = this.ashPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < this.ashCount; i++) {
+      const idx = i * 3;
+      let ax = this.ashPositions[idx] + Math.sin(t * 0.7 + i) * 0.35 * dt + 0.25 * dt;
+      let ay = this.ashPositions[idx + 1] - 0.28 * dt;
+      let az = this.ashPositions[idx + 2] + Math.cos(t * 0.5 + i) * 0.22 * dt;
+      if (ay < 0.2 || Math.hypot(ax - cx, az - cz) > 22) {
+        ax = cx + (Math.random() - 0.5) * 32;
+        ay = 3.5 + Math.random() * 4.5;
+        az = cz + (Math.random() - 0.5) * 32;
+      }
+      this.ashPositions[idx] = ax;
+      this.ashPositions[idx + 1] = ay;
+      this.ashPositions[idx + 2] = az;
+    }
+    ashAttr.needsUpdate = true;
+
+    // Rising campfire smoke puffs facing camera
+    this.smokeTimer -= dt;
+    if (this.smokeTimer <= 0) this.smokeTimer = 0.42;
+    for (let i = this.smokePuffs.length - 1; i >= 0; i--) {
+      const sp = this.smokePuffs[i];
+      sp.life -= dt;
+      if (sp.life <= 0) {
+        this.dynamicGroup.remove(sp.mesh);
+        (sp.mesh.material as THREE.Material).dispose();
+        this.smokePuffs.splice(i, 1);
+        continue;
+      }
+      sp.mesh.position.x += sp.vx * dt;
+      sp.mesh.position.y += sp.vy * dt;
+      sp.mesh.position.z += sp.vz * dt;
+      const frac = 1 - sp.life / sp.maxLife;
+      sp.mesh.scale.setScalar(0.8 + frac * 1.9);
+      (sp.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - frac) * 0.34;
+      sp.mesh.quaternion.copy(this.camera.quaternion);
+    }
+  }
+
   private syncObstacles(obstacles: WorldObstacle[], camWx: number, camWz: number): void {
     for (const o of obstacles) {
       let m = this.obstacleMeshes.get(o.id);
@@ -1167,7 +1459,9 @@ export class Deathzone3D {
       const g = this.lowPassageMeshes.get(lp.id);
       if (g) g.visible = Math.hypot(toWx(lp.x + lp.w * 0.5) - camWx, toWz(lp.y + lp.h * 0.5) - camWz) < visDist;
     }
+    const aliveWalls = new Set<string>();
     for (const bw of breakableWalls) {
+      aliveWalls.add(bw.id);
       const rig = this.breakableWallRigs.get(bw.id);
       if (!rig) continue;
       rig.group.visible = Math.hypot(toWx(bw.x + bw.w * 0.5) - camWx, toWz(bw.y + bw.h * 0.5) - camWz) < visDist;
@@ -1175,7 +1469,12 @@ export class Deathzone3D {
       if (bw.broken !== rig.lastBroken || Math.abs(ratio - rig.lastHpRatio) > 0.05) {
         rig.lastBroken = bw.broken;
         rig.lastHpRatio = ratio;
-        rig.solidMesh.visible = !bw.broken;
+        if (bw.broken) {
+          rig.solidMesh.visible = false;
+          rig.solidMesh.parent?.remove(rig.solidMesh);
+        } else {
+          rig.solidMesh.visible = true;
+        }
         rig.lintelMesh.visible = bw.broken && bw.openingType === 'low_crouch';
         rig.rubbleGroup.visible = bw.broken;
         const crackCount = bw.broken ? 0 : ratio < 0.45 ? 4 : ratio < 0.78 ? 3 : 2;
@@ -1184,6 +1483,104 @@ export class Deathzone3D {
         });
       }
     }
+    // Physically remove solid mesh for full-opening walls already spliced out of world.breakableWalls
+    for (const [id, rig] of this.breakableWallRigs.entries()) {
+      if (!aliveWalls.has(id) && !rig.lastBroken) {
+        rig.lastBroken = true;
+        rig.lastHpRatio = 0;
+        rig.solidMesh.visible = false;
+        rig.solidMesh.parent?.remove(rig.solidMesh);
+        rig.lintelMesh.visible = false;
+        rig.rubbleGroup.visible = true;
+        rig.crackMeshes.forEach((cm) => {
+          cm.visible = false;
+        });
+      }
+    }
+  }
+
+  /** Computes camera forward vector projected onto XZ plane (y = 0) and right vector (forward x up). */
+  public getForwardXZ(fallbackAngle: number): { fx: number; fz: number; rx: number; rz: number } {
+    this.camera.updateMatrixWorld();
+    _fwdTmp.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    _fwdTmp.y = 0;
+    if (_fwdTmp.lengthSq() > 1e-6) {
+      _fwdTmp.normalize();
+    } else {
+      _fwdTmp.set(Math.cos(fallbackAngle), 0, Math.sin(fallbackAngle));
+    }
+    _rightTmp.crossVectors(_fwdTmp, THREE.Object3D.DEFAULT_UP).normalize();
+    return { fx: _fwdTmp.x, fz: _fwdTmp.z, rx: _rightTmp.x, rz: _rightTmp.z };
+  }
+
+  /** Fires a Three.js Raycaster from the exact center of the camera (0, 0) up to maxDistM meters. */
+  public raycastCenter(maxDistM = 3.2): CenterHit | null {
+    this.camera.updateMatrixWorld();
+    const cx = this.camera.position.x;
+    const cz = this.camera.position.z;
+    const cullR = maxDistM + 6.5;
+
+    const targets: THREE.Object3D[] = [];
+
+    for (const [id, rig] of this.breakableWallRigs.entries()) {
+      if (!rig.group.visible || rig.lastBroken || !rig.solidMesh.visible || !rig.solidMesh.parent) continue;
+      const wp = rig.group.position;
+      if (Math.hypot(wp.x - cx, wp.z - cz) > cullR) continue;
+      rig.solidMesh.userData.dzHit = { kind: 'breakable_wall', id };
+      targets.push(rig.solidMesh);
+    }
+
+    for (const [id, rig] of this.zombieRigs.entries()) {
+      if (!rig.root.visible || rig.root.userData.dzAlive === false) continue;
+      const wp = rig.root.position;
+      if (Math.hypot(wp.x - cx, wp.z - cz) > cullR) continue;
+      rig.root.userData.dzHit = { kind: 'zombie', id };
+      targets.push(rig.root);
+    }
+
+    for (const brig of this.buildingRigs) {
+      if (!brig.root.visible) continue;
+      if (Math.hypot(brig.centerWx - cx, brig.centerWz - cz) > 26) continue;
+      for (const dr of brig.doors) {
+        if (dr.door.open || dr.door.broken || !dr.panel.visible) continue;
+        dr.panel.userData.dzHit = { kind: 'door', id: dr.door.id, buildingId: brig.building.id };
+        targets.push(dr.panel);
+      }
+    }
+
+    for (const [id, g] of this.propGroups.entries()) {
+      if (!g.visible) continue;
+      const wp = g.position;
+      if (Math.hypot(wp.x - cx, wp.z - cz) > cullR) continue;
+      g.userData.dzHit = { kind: 'prop', id };
+      targets.push(g);
+    }
+
+    if (targets.length === 0) return null;
+
+    this.raycaster.setFromCamera(_zeroNdc, this.camera);
+    this.raycaster.near = 0.05;
+    this.raycaster.far = maxDistM;
+
+    const hits = this.raycaster.intersectObjects(targets, true);
+    for (const hit of hits) {
+      if (hit.distance > maxDistM) break;
+      let cur: THREE.Object3D | null = hit.object;
+      while (cur) {
+        const meta = cur.userData?.dzHit as
+          | { kind: 'breakable_wall' | 'zombie' | 'prop'; id: string }
+          | { kind: 'door'; id: string; buildingId: string }
+          | undefined;
+        if (meta) {
+          if (meta.kind === 'door') {
+            return { kind: 'door', id: meta.id, buildingId: meta.buildingId, distance: hit.distance, point: hit.point.clone() };
+          }
+          return { kind: meta.kind, id: meta.id, distance: hit.distance, point: hit.point.clone() };
+        }
+        cur = cur.parent;
+      }
+    }
+    return null;
   }
 
   private syncStructures(structures: PlayerStructure[]): void {
@@ -1211,10 +1608,12 @@ export class Deathzone3D {
 
   private syncZombies(zombies: Zombie[], camWx: number, camWz: number, dt: number): void {
     const alive = new Set<string>();
+    const t = performance.now() * 0.001;
     for (const z of zombies) {
       const wx = toWx(z.x);
       const wz = toWz(z.y);
-      if (Math.hypot(wx - camWx, wz - camWz) > ACTIVE_RADIUS_M) {
+      const dist = Math.hypot(wx - camWx, wz - camWz);
+      if (dist > ACTIVE_RADIUS_M) {
         const old = this.zombieRigs.get(z.id);
         if (old) old.root.visible = false;
         continue;
@@ -1227,18 +1626,89 @@ export class Deathzone3D {
         this.zombieRigs.set(z.id, rig);
       }
       rig.root.visible = true;
-      rig.root.position.set(wx, 0, wz);
-      rig.root.rotation.y = Math.atan2(Math.cos(z.angle), Math.sin(z.angle));
-      const swing = Math.sin(z.walkPhase * 1.2) * 0.45;
-      rig.leftLeg.rotation.x = swing;
-      rig.rightLeg.rotation.x = -swing;
+      rig.root.userData.dzAlive = z.state !== 'ko';
+      const floorY = z.z ?? 0;
+      const seed = z.animSeed ?? hashRand(z.homeX + z.homeY) * 10;
+
       if (z.state === 'ko') {
-        rig.body.rotation.x = THREE.MathUtils.damp(rig.body.rotation.x, Math.PI * 0.48, 8, dt);
+        // Progressive death collapse onto floorY + 0.1 instead of vanishing instantly
+        const dp = Math.min(1, z.deathTimer ?? 1);
+        const eased = 1 - (1 - dp) * (1 - dp);
+        rig.root.position.set(wx, floorY + 0.1 * eased, wz);
+        rig.body.rotation.x = THREE.MathUtils.lerp(0, Math.PI * 0.49, eased);
+        rig.body.position.y = THREE.MathUtils.lerp(0, 0.14, eased);
+        rig.leftArm.rotation.x = THREE.MathUtils.lerp(rig.leftArm.rotation.x, -0.35, dt * 6);
+        rig.rightArm.rotation.x = THREE.MathUtils.lerp(rig.rightArm.rotation.x, 0.4, dt * 6);
+        this.applyHitFlash(rig, false);
+        continue;
+      }
+
+      rig.root.position.set(wx, floorY, wz);
+      rig.root.rotation.y = Math.atan2(Math.cos(z.angle), Math.sin(z.angle));
+      rig.body.position.y = 0;
+
+      // Skip detailed limb animation beyond 44m for crisp FPS
+      if (dist > 44) {
+        this.applyHitFlash(rig, z.hitFlash > 0);
+        continue;
+      }
+
+      const spd = Math.hypot(z.vx, z.vy);
+      if (z.state === 'windup' || z.state === 'bashing') {
+        // Rapid arm raise & slam synced with attack/door-bash
+        const slam = Math.sin(t * 14 + seed);
+        rig.torsoGroup.rotation.x = 0.24 + slam * 0.18;
+        rig.leftArm.rotation.x = -Math.PI * 0.85 + Math.max(0, slam) * 0.9;
+        rig.rightArm.rotation.x = -Math.PI * 0.85 + Math.max(0, -slam) * 0.9;
+        rig.leftElbow.rotation.x = -0.35;
+        rig.rightElbow.rotation.x = -0.35;
+      } else if (z.state === 'chase') {
+        // Aggressive forward hunch, grabbing outstretched arms, erratic sway
+        const w = z.walkPhase * 1.45;
+        rig.body.rotation.x = 0.16;
+        rig.torsoGroup.rotation.x = 0.22;
+        rig.torsoGroup.rotation.z = Math.sin(w * 0.9 + seed) * 0.12;
+        rig.head.rotation.y = Math.sin(t * 3.1 + seed) * 0.16;
+        rig.leftLeg.rotation.x = Math.sin(w) * 0.65;
+        rig.rightLeg.rotation.x = -Math.sin(w) * 0.55;
+        rig.leftKnee.rotation.x = Math.max(0, -Math.sin(w)) * 0.45;
+        rig.rightKnee.rotation.x = Math.max(0, Math.sin(w)) * 0.45;
+        rig.leftArm.rotation.x = -Math.PI * 0.5 + Math.sin(w) * 0.24;
+        rig.rightArm.rotation.x = -Math.PI * 0.5 - Math.sin(w) * 0.24;
+        rig.leftElbow.rotation.x = -0.45;
+        rig.rightElbow.rotation.x = -0.45;
+      } else if (spd > 6) {
+        // Asymmetric limping patrol leg drag
+        const w = z.walkPhase * 1.1;
+        rig.body.rotation.x = 0.06;
+        rig.torsoGroup.rotation.x = 0.1 + Math.sin(w * 0.5) * 0.05;
+        rig.torsoGroup.rotation.z = Math.sin(w) * 0.09;
+        rig.leftLeg.rotation.x = Math.sin(w) * 0.48;
+        rig.rightLeg.rotation.x = -Math.sin(w) * 0.26;
+        rig.leftKnee.rotation.x = Math.max(0, -Math.sin(w)) * 0.35;
+        rig.rightKnee.rotation.x = 0.14;
+        rig.leftArm.rotation.x = -Math.PI * 0.36 + Math.sin(w) * 0.12;
+        rig.rightArm.rotation.x = -Math.PI * 0.24 - Math.sin(w) * 0.1;
+        rig.leftElbow.rotation.x = -0.3;
+        rig.rightElbow.rotation.x = -0.22;
       } else {
+        // Idle heavy breathing & eerie slow head scan
+        const br = Math.sin(t * 2.1 + seed);
         rig.body.rotation.x = 0;
-        const armReach = z.state === 'windup' ? -Math.PI * 0.85 : -Math.PI * 0.42;
-        rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, armReach, 10, dt);
-        rig.rightArm.rotation.x = rig.leftArm.rotation.x;
+        rig.torsoGroup.rotation.x = 0.08 + br * 0.04;
+        rig.torsoGroup.rotation.z = br * 0.025;
+        rig.head.rotation.y = Math.sin(t * 0.7 + seed) * 0.35;
+        rig.leftLeg.rotation.x = 0;
+        rig.rightLeg.rotation.x = 0;
+        rig.leftKnee.rotation.x = 0;
+        rig.rightKnee.rotation.x = 0;
+        rig.leftArm.rotation.x = -0.6 + br * 0.08;
+        rig.rightArm.rotation.x = -0.55 - br * 0.08;
+      }
+
+      // Hit recoil backward + flash
+      if (z.hitFlash > 0) {
+        rig.torsoGroup.rotation.x -= 0.35;
       }
       this.applyHitFlash(rig, z.hitFlash > 0);
     }
@@ -1251,6 +1721,7 @@ export class Deathzone3D {
   }
 
   private syncSurvivors(survivors: Survivor[], camWx: number, camWz: number, _dt: number): void {
+    const t = performance.now() * 0.001;
     for (const s of survivors) {
       const wx = toWx(s.x);
       const wz = toWz(s.y);
@@ -1267,9 +1738,30 @@ export class Deathzone3D {
       rig.root.position.set(wx, 0, wz);
       rig.root.rotation.y = Math.atan2(Math.cos(s.angle), Math.sin(s.angle));
       rig.backpack.visible = s.recruited;
-      const swing = Math.hypot(s.vx, s.vy) > 6 ? Math.sin(s.walkPhase * 1.3) * 0.45 : 0;
-      rig.leftLeg.rotation.x = swing;
-      rig.rightLeg.rotation.x = -swing;
+      const spd = Math.hypot(s.vx, s.vy);
+      if (s.taskState === 'chop') {
+        const chop = Math.sin(t * 7.5);
+        rig.torsoGroup.rotation.y = chop * 0.25;
+        rig.rightArm.rotation.x = -1.2 + chop * 1.1;
+        rig.leftArm.rotation.x = -0.9 + chop * 0.8;
+        rig.setHeldItem('axe');
+      } else if (s.taskState === 'repair') {
+        const hammer = Math.sin(t * 9.0);
+        rig.torsoGroup.rotation.y = 0;
+        rig.rightArm.rotation.x = -1.1 + hammer * 0.95;
+        rig.leftArm.rotation.x = -0.45;
+        rig.setHeldItem('hammer');
+      } else {
+        rig.torsoGroup.rotation.y = 0;
+        const swing = spd > 6 ? Math.sin(s.walkPhase * 1.3) * 0.5 : 0;
+        rig.leftLeg.rotation.x = swing;
+        rig.rightLeg.rotation.x = -swing;
+        rig.leftKnee.rotation.x = Math.max(0, -swing) * 0.4;
+        rig.rightKnee.rotation.x = Math.max(0, swing) * 0.4;
+        rig.leftArm.rotation.x = -swing * 0.55;
+        rig.rightArm.rotation.x = swing * 0.45;
+        rig.setHeldItem(s.role === 'Centinela' ? 'pistol' : s.role === 'Constructor' ? 'hammer' : 'axe');
+      }
     }
   }
 

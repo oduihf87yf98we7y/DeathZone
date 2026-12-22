@@ -384,11 +384,33 @@ export interface FurnitureObj {
   lootPool: LootPoolType;
 }
 
+export interface StairwellDef {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  dir: 'n' | 's' | 'e' | 'w';
+  fromFloor: number;
+  toFloor: number;
+}
+
+export interface BalconyDef {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  floor: number;
+}
+
 export interface Building {
   id: string;
   type: BuildingType;
   label: string;
   zoneId: string;
+  zoneKind?: 'downtown' | 'residential' | 'industrial' | 'outskirts';
+  floors?: number;
+  stairwells?: StairwellDef[];
+  balcony?: BalconyDef;
   x: number;
   y: number;
   w: number;
@@ -398,7 +420,7 @@ export interface Building {
   roofAlpha: number;
   walls: WallSegment[];
   doors: DoorObj[];
-  windows: Array<{ x: number; y: number; w: number; h: number; barred?: boolean }>;
+  windows: Array<{ x: number; y: number; w: number; h: number; barred?: boolean; floor?: number }>;
   furniture: FurnitureObj[];
   isStarterHouse?: boolean;
 }
@@ -664,6 +686,10 @@ export interface Zombie {
   bashTimer?: number;
   homeX: number;
   homeY: number;
+  z?: number;
+  deathTimer?: number;
+  attackAnim?: number;
+  animSeed?: number;
 }
 
 export type SurvivorOrder = 'defend' | 'follow' | 'attack' | 'work';
@@ -815,6 +841,10 @@ export interface PlayerState {
   maxStamina: number;
   exhausted: boolean;
   exhaustTimer: number;
+  // First-person viewmodel & animation impulses
+  shoveTimer?: number;
+  useAnimTimer?: number;
+  landBounce?: number;
 }
 
 export interface GameStats {

@@ -1,6 +1,7 @@
 import {
   ActiveNoiseBeacon,
   ActiveOverlay,
+  BreakableWall,
   Campsite,
   DoorObj,
   ElevationPlatform,
@@ -51,6 +52,7 @@ import {
   hasInteriorLineOfSight,
   HEAVY_SWING_STAMINA_COST,
   isBlockedByBreakableWall,
+  isBlockedByBuildingWall3D,
   isBlockedByLowPassage,
   isBlockedByPlatformSide,
   isInsideBuilding,
@@ -64,6 +66,7 @@ import {
   RECIPE_DEFS,
   repairSlot,
   resolveEntityBuildingCollisions,
+  resolveVerticalPhysics,
   revealFogAround,
   rollCampsiteLoot,
   rollLootPool,
@@ -282,7 +285,7 @@ export class GameEngine {
   private lastPointerX = 0;
   private lastPointerY = 0;
   private pointerLocked = false;
-  private cameraMode: CameraMode = 'third';
+  private cameraMode: CameraMode = 'first';
 
   constructor(container: HTMLElement, onHudSync: (snap: HudSnapshot) => void) {
     this.container = container;
@@ -292,6 +295,14 @@ export class GameEngine {
 
     this.initFreshWorld();
     this.bindEvents();
+  }
+
+  public lookDelta(dx: number, dy: number): void {
+    if (this.phase !== 'playing' || this.overlay !== 'none') return;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.abs(dx) > 120 || Math.abs(dy) > 120) return;
+    const limit = 1.45;
+    this.player.angle += dx * 0.0046;
+    this.scene3d.firstPersonPitch = Math.max(-limit, Math.min(limit, this.scene3d.firstPersonPitch - dy * 0.0038));
   }
 
   public toggleCameraMode(): CameraMode {
@@ -770,6 +781,7 @@ export class GameEngine {
 
     const res = consumePlayerItem(this.player, slot.itemId);
     if (res.ok) {
+      this.player.useAnimTimer = 0.45;
       this.sound.play('pickup');
       this.spawnText(this.player.x, this.player.y - 24, res.msg, res.color);
       this.showToast(res.msg);
@@ -1038,9 +1050,16 @@ export class GameEngine {
     if (this.phase === 'playing' && this.overlay === 'none' && this.cameraMode === 'first') {
       const dx = this.pointerLocked ? e.movementX : (this.lastPointerX ? e.clientX - this.lastPointerX : 0);
       const dy = this.pointerLocked ? e.movementY : (this.lastPointerY ? e.clientY - this.lastPointerY : 0);
-      if (this.pointerLocked || this.mouseDown || Math.abs(dx) < 60) {
+      // Discard absurd pointer-lock activation spikes (> 120 px/event)
+      const isValidDelta =
+        Number.isFinite(dx) &&
+        Number.isFinite(dy) &&
+        Math.abs(dx) <= 120 &&
+        Math.abs(dy) <= 120;
+      if (isValidDelta && (this.pointerLocked || this.mouseDown || Math.abs(dx) < 60)) {
+        const limit = 1.45;
         this.player.angle += dx * 0.0042;
-        this.scene3d.firstPersonPitch = Math.max(-0.55, Math.min(0.48, this.scene3d.firstPersonPitch - dy * 0.0032));
+        this.scene3d.firstPersonPitch = Math.max(-limit, Math.min(limit, this.scene3d.firstPersonPitch - dy * 0.0034));
       }
     }
     this.lastPointerX = e.clientX;
@@ -1056,6 +1075,13 @@ export class GameEngine {
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
     if (this.phase === 'playing' && this.overlay === 'none') {
+      if (this.cameraMode === 'first' && document.pointerLockElement !== this.canvas && !this.scene3d.isSoftwareGl) {
+        try {
+          this.canvas.requestPointerLock?.();
+        } catch {
+          // ignore pointer lock denials inside iframes
+        }
+      }
       if (e.button === 2) {
         if (!this.performShove()) {
           this.cycleToolMode();
@@ -1329,14 +1355,15 @@ export class GameEngine {
     if (this.keysHeld.has('a') || this.keysHeld.has('arrowleft')) rawX -= 1;
     if (this.keysHeld.has('d') || this.keysHeld.has('arrowright')) rawX += 1;
 
-    // In first-person mode, W/S moves forward/back along look vector and A/D strafes
+    // In first-person mode, WASD uses camera forward vector strictly projected onto the XZ plane
     let mx = rawX;
     let my = rawY;
     if (this.cameraMode === 'first' && Math.hypot(rawX, rawY) > 0.06) {
+      const { fx, fz, rx, rz } = this.scene3d.getForwardXZ(p.angle);
       const fwd = -rawY;
       const strafe = rawX;
-      mx = Math.cos(p.angle) * fwd - Math.sin(p.angle) * strafe;
-      my = Math.sin(p.angle) * fwd + Math.cos(p.angle) * strafe;
+      mx = fx * fwd + rx * strafe;
+      my = fz * fwd + rz * strafe;
     }
 
     this.currentWaterState = getWaterStateAt(p.x, p.y, this.world.waterBodies, this.world.bridges);
@@ -1398,7 +1425,12 @@ export class GameEngine {
     p.x = Math.max(30, Math.min(WORLD_SIZE - 30, p.x));
     p.y = Math.max(30, Math.min(WORLD_SIZE - 30, p.y));
 
-    // Jump & gravity verticality
+    // Decay viewmodel action timers & landing bounce impulse
+    p.shoveTimer = Math.max(0, (p.shoveTimer ?? 0) - dt);
+    p.useAnimTimer = Math.max(0, (p.useAnimTimer ?? 0) - dt);
+    p.landBounce = Math.max(0, (p.landBounce ?? 0) - dt * 3.8);
+
+    // Multi-floor jump, stairwell slope, balcony drop, ceiling clamp & gravity verticality
     let wantsJump = false;
     if (this.jumpBuffered > 0) {
       this.jumpBuffered = Math.max(0, this.jumpBuffered - dt);
@@ -1413,11 +1445,11 @@ export class GameEngine {
         this.jumpBuffered = 0;
       }
     }
-    const groundZ = getGroundHeightAt(p.x, p.y, p.radius, p.z, this.world.platforms);
-    const vert = stepPlayerVerticality(p, dt, groundZ, wantsJump);
+    const vert = resolveVerticalPhysics(p, dt, this.world.buildings, this.world.platforms, wantsJump);
     if (vert.jumped) {
       this.sound.play('jump');
     } else if (vert.landed) {
+      p.landBounce = Math.min(1, vert.impactSpeed * 0.11);
       if (vert.impactSpeed > 6.0) {
         this.sound.play('land_hard');
         this.trauma = Math.min(1, this.trauma + Math.min(0.45, vert.impactSpeed * 0.032));
@@ -1901,6 +1933,7 @@ export class GameEngine {
     }
     const ang = Math.atan2(target.y - p.y, target.x - p.x);
     p.angle = ang;
+    p.shoveTimer = 0.28;
     p.attackDuration = 0.28;
     p.attackTimer = 0.28;
     this.sound.play('shove');
@@ -1933,9 +1966,145 @@ export class GameEngine {
     p.attackTimer = cd;
     this.sound.play('punch');
 
+    const wallDmg =
+      activeId === 'sledgehammer'
+        ? 60
+        : activeId === 'pickaxe' || activeId === 'hammer'
+          ? 32
+          : activeId === 'crowbar' || activeId === 'axe' || activeId === 'reinforced_axe'
+            ? 18
+            : 0;
+
+    const applyBreakableWallHit = (bw: BreakableWall, hitPx: number, hitPy: number) => {
+      if (bw.broken) return;
+      const cx = bw.x + bw.w * 0.5;
+      const cy = bw.y + bw.h * 0.5;
+      if (wallDmg <= 0) {
+        this.sound.play('wall_hit');
+        this.trauma = Math.min(1, this.trauma + 0.08);
+        this.spawnParticles(hitPx, hitPy, '#94867A', 5);
+        this.showToast('Necesitas un Mazo, Pico o Martillo para derribar esta pared.');
+        return;
+      }
+      const res = damageBreakableWall(bw, wallDmg);
+      hitSomething = true;
+      if (res.broke) {
+        this.sound.play('wall_break');
+        this.trauma = Math.min(1, this.trauma + 0.55);
+        this.spawnParticles(hitPx, hitPy, '#94867A', 22);
+        this.emitNoise(cx, cy, 480, 'demolition', '#F59E0B');
+        this.dropLoot(cx, cy, 'bricks', 2 + Math.floor(Math.random() * 2));
+        // Remove full-opening broken walls straight from collision array; keep low_crouch lintel entry as broken
+        if (bw.openingType === 'full') {
+          this.world.breakableWalls = this.world.breakableWalls.filter((w) => w.id !== bw.id);
+        }
+        this.spawnText(
+          cx,
+          cy - 22,
+          bw.openingType === 'low_crouch' ? '¡Hueco abierto! (Agáchate)' : '¡Pared derribada!',
+          '#FDE047'
+        );
+        this.showToast(
+          bw.openingType === 'low_crouch'
+            ? 'Hueco bajo abierto — usa C/Ctrl para cruzar agachado.'
+            : '¡Muro demolido! El ruido atrajo zombies cercanos.'
+        );
+        this.emitHud();
+      } else {
+        this.sound.play('wall_hit');
+        this.trauma = Math.min(1, this.trauma + 0.28);
+        this.spawnParticles(hitPx, hitPy, '#A89B8E', 12);
+        this.emitNoise(cx, cy, 360, 'demolition', '#D97706');
+        this.spawnText(cx, cy - 18, `-${wallDmg} (${Math.ceil((res.remainingHp / bw.maxHp) * 100)}%)`, '#FDBA74');
+      }
+    };
+
     const hitX = p.x + Math.cos(p.angle) * (range * 0.65);
     const hitY = p.y + Math.sin(p.angle) * (range * 0.65);
     let hitSomething = false;
+
+    // First-person exact center-screen 3D Raycaster (reach 3.2m for sledgehammer)
+    if (this.cameraMode === 'first') {
+      const reachM = activeId === 'sledgehammer' ? 3.2 : Math.max(2.6, range * 0.04);
+      const centerHit = this.scene3d.raycastCenter(reachM);
+      if (centerHit) {
+        const hx = centerHit.point.x / 0.04;
+        const hy = centerHit.point.z / 0.04;
+        if (centerHit.kind === 'breakable_wall') {
+          const bw = this.world.breakableWalls.find((w) => w.id === centerHit.id && !w.broken);
+          if (bw) applyBreakableWallHit(bw, hx, hy);
+        } else if (centerHit.kind === 'zombie') {
+          const z = this.world.zombies.find((zz) => zz.id === centerHit.id && zz.state !== 'ko');
+          if (z) {
+            const heavyKb = activeId === 'sledgehammer' ? Math.max(kb, 34) : kb;
+            this.damageZombie(z, dmg, p.angle, heavyKb);
+            this.spawnParticles(hx, hy, '#7F1D1D', activeId === 'sledgehammer' ? 14 : 7);
+            if (stunSec > 0 && z.hp > 0) {
+              z.state = 'recover';
+              z.stateTimer = stunSec;
+              this.spawnText(z.x, z.y - 34, '¡Aturdido!', '#FACC15');
+            }
+            hitSomething = true;
+          }
+        } else if (centerHit.kind === 'door') {
+          const b = this.world.buildings.find((bb) => bb.id === centerHit.buildingId);
+          const door = b?.doors.find((dd) => dd.id === centerHit.id && !dd.open && !dd.broken);
+          if (door) {
+            door.maxHp = getDoorMaxHp(door);
+            const curHp = door.hp ?? door.maxHp;
+            const dDmg = activeId === 'sledgehammer' ? 999 : Math.max(12, dmg);
+            door.hp = Math.max(0, curHp - dDmg);
+            hitSomething = true;
+            this.spawnParticles(hx, hy, '#92400E', activeId === 'sledgehammer' ? 16 : 8);
+            if (door.hp <= 0) {
+              door.locked = false;
+              door.welded = false;
+              door.open = true;
+              door.broken = true;
+              this.sound.play('wall_break');
+              this.emitNoise(hx, hy, 460, 'demolition', '#F59E0B');
+              this.trauma = Math.min(1, this.trauma + 0.45);
+              this.showToast(activeId === 'sledgehammer' ? '¡Puerta destrozada con el Mazo!' : '¡Puerta abierta a la fuerza!');
+            } else {
+              this.sound.play('wall_hit');
+              this.emitNoise(hx, hy, 280, 'demolition', '#D97706');
+              this.trauma = Math.min(1, this.trauma + 0.2);
+            }
+          }
+        } else if (centerHit.kind === 'prop') {
+          const prop = this.world.props.find((pr) => pr.id === centerHit.id && !pr.depleted && pr.kind !== 'streetlight');
+          if (prop) {
+            const mult = prop.kind === 'tree' || prop.kind === 'pine' ? treeBonus : 1.0;
+            prop.hp -= dmg * mult;
+            prop.hitFlash = 0.12;
+            this.sound.play(activeId === 'sledgehammer' ? 'wall_hit' : 'hit');
+            this.spawnParticles(hx, hy, prop.kind === 'scrap_car' ? '#94A3B8' : '#854D0E', 10);
+            hitSomething = true;
+            if (prop.hp <= 0) {
+              prop.depleted = true;
+              if (prop.kind === 'tree' || prop.kind === 'pine') {
+                this.dropLoot(prop.x, prop.y, 'wood_logs', 4 + Math.floor(Math.random() * 4));
+              } else if (prop.kind === 'scrap_car') {
+                this.dropLoot(prop.x, prop.y, 'scrap', 2 + Math.floor(Math.random() * 2));
+                if (Math.random() < 0.28) this.dropLoot(prop.x + 12, prop.y, 'rope', 1);
+              } else if (prop.kind === 'crate') {
+                this.dropLoot(prop.x - 10, prop.y, 'wood_planks', 1 + (Math.random() < 0.4 ? 1 : 0));
+                const r = Math.random();
+                if (r < 0.12) this.dropLoot(prop.x, prop.y, 'canned_beans', 1);
+                else if (r < 0.20) this.dropLoot(prop.x, prop.y, 'water_bottle', 1);
+                else if (r < 0.35) this.dropLoot(prop.x, prop.y, 'nails', 2);
+              }
+            }
+          }
+        }
+      }
+
+      if (hitSomething) {
+        this.trauma = Math.min(1, this.trauma + 0.15);
+        this.drainActiveToolDurability(activeId === 'sledgehammer' ? 2 : 1);
+      }
+      return;
+    }
 
     for (const z of this.world.zombies) {
       if (z.state === 'ko') continue;
@@ -1952,48 +2121,12 @@ export class GameEngine {
       }
     }
 
-    // Check BreakableWall demolition hits
-    const wallDmg =
-      activeId === 'sledgehammer'
-        ? 60
-        : activeId === 'pickaxe' || activeId === 'hammer'
-          ? 32
-          : activeId === 'crowbar' || activeId === 'axe' || activeId === 'reinforced_axe'
-            ? 18
-            : 0;
+    // Check BreakableWall demolition hits (3rd-person fallback)
     if (wallDmg > 0) {
       for (const bw of this.world.breakableWalls) {
         if (bw.broken) continue;
         if (this.circleRect(hitX, hitY, range * 0.55, bw.x, bw.y, bw.w, bw.h)) {
-          const cx = bw.x + bw.w * 0.5;
-          const cy = bw.y + bw.h * 0.5;
-          const res = damageBreakableWall(bw, wallDmg);
-          hitSomething = true;
-          if (res.broke) {
-            this.sound.play('wall_break');
-            this.trauma = Math.min(1, this.trauma + 0.52);
-            this.spawnParticles(cx, cy, '#94867A', 18);
-            this.emitNoise(cx, cy, 460, 'demolition', '#F59E0B');
-            this.dropLoot(cx, cy, 'bricks', 2 + Math.floor(Math.random() * 2));
-            this.spawnText(
-              cx,
-              cy - 22,
-              bw.openingType === 'low_crouch' ? '¡Hueco abierto! (Agáchate)' : '¡Pared derribada!',
-              '#FDE047'
-            );
-            this.showToast(
-              bw.openingType === 'low_crouch'
-                ? 'Hueco bajo abierto — usa C/Ctrl para cruzar agachado.'
-                : '¡Muro demolido! El ruido atrajo zombies cercanos.'
-            );
-            this.emitHud();
-          } else {
-            this.sound.play('wall_hit');
-            this.trauma = Math.min(1, this.trauma + 0.24);
-            this.spawnParticles(cx, cy, '#A89B8E', 8);
-            this.emitNoise(cx, cy, 340, 'demolition', '#D97706');
-            this.spawnText(cx, cy - 18, `-${wallDmg} (${Math.ceil((res.remainingHp / bw.maxHp) * 100)}%)`, '#FDBA74');
-          }
+          applyBreakableWallHit(bw, bw.x + bw.w * 0.5, bw.y + bw.h * 0.5);
           break;
         }
       }
@@ -3200,7 +3333,8 @@ export class GameEngine {
     if (z.hp <= 0) {
       z.hp = 0;
       z.state = 'ko';
-      z.koTimer = 0.35;
+      z.deathTimer = 0;
+      z.koTimer = 3.2;
       this.hitstopTimer = 0.04;
       this.trauma = Math.min(1, this.trauma + 0.25);
       this.stats.zombiesKilled += 1;
@@ -3805,7 +3939,7 @@ export class GameEngine {
     this.spawnParticles(cx, cy, '#92400E', 7);
     const doorDist = Math.hypot(cx - this.player.x, cy - this.player.y);
     if (doorDist < 920) {
-      this.sound.play('wood_bash');
+      this.sound.playSpatial('wood_bash', cx, cy, this.player.x, this.player.y, this.player.angle);
       if (doorDist < 420) {
         this.trauma = Math.min(1, this.trauma + 0.14);
         this.player.stress = Math.min(100, this.player.stress + 2.5);
@@ -3874,6 +4008,7 @@ export class GameEngine {
     for (let i = this.world.zombies.length - 1; i >= 0; i--) {
       const z = this.world.zombies[i];
       if (z.state === 'ko') {
+        z.deathTimer = Math.min(1, (z.deathTimer ?? 0) + dt * 1.45);
         z.koTimer -= dt;
         if (z.koTimer <= 0) {
           this.world.zombies.splice(i, 1);
@@ -4019,7 +4154,7 @@ export class GameEngine {
             this.stingerCooldown = 16;
             this.trauma = Math.min(1, this.trauma + 0.28);
           } else if (this.groanCooldown <= 0) {
-            this.sound.play('zombie_groan');
+            this.sound.playSpatial('zombie_groan', z.x, z.y, p.x, p.y, p.angle);
             this.groanCooldown = 3.5;
           }
         }
@@ -4632,12 +4767,8 @@ export class GameEngine {
         return false;
       }
       for (const b of this.world.buildings) {
-        if (nx < b.x - 40 || nx > b.x + b.w + 40 || ny < b.y - 40 || ny > b.y + b.h + 40) continue;
-        for (const w of b.walls) {
-          if (this.circleRect(nx, ny, ent.radius, w.x, w.y, w.w, w.h)) return false;
-        }
-        for (const d of b.doors) {
-          if (!d.open && !d.broken && this.circleRect(nx, ny, ent.radius, d.x, d.y, d.w, d.h)) return false;
+        if (isBlockedByBuildingWall3D(nx, ny, ent.radius, entZ, entH, b)) {
+          return false;
         }
       }
       for (const s of this.structures) {
